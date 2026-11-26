@@ -21,6 +21,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#include <stdbool.h>
 
 /* semaphore backend options */
 #define FT_POSIX 1
@@ -55,6 +56,10 @@ typedef struct
   int fd;
   dev_t lock_dev;
   ino_t lock_ino;
+  int inherited_fd;
+  dev_t inherited_dev;
+  ino_t inherited_ino;
+  bool lock_uses_inherited_fd;
   pthread_mutex_t local_lock;
   unsigned int lock_depth;
 #endif

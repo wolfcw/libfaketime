@@ -15,6 +15,24 @@ run()
 {
   init
   if [ "$PLATFORM" = "linuxlike" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+      if FAKETIME='@2020-06-15 12:00:00' \
+        LD_PRELOAD="${FAKETIME_TESTLIB:-../src/libfaketime.so.1}" ./privilege_drop_test; then
+        echo "out=1 forked privilege-drop worker can use inherited flock fallback - ok"
+      else
+        status=$?
+        if [ "$status" -eq 77 ]; then
+          echo "out=skip privilege-drop test unavailable - ok"
+        else
+          echo "out=$status forked privilege-drop worker can use inherited flock fallback - bad"
+          return 1
+        fi
+      fi
+    else
+      echo "out=skip privilege-drop test requires root - ok"
+    fi
+  fi
+  if [ "$PLATFORM" = "linuxlike" ]; then
     typeset iteration
     for iteration in 1 2 3; do
       if FAKETIME=+0 LD_PRELOAD="${FAKETIME_TESTLIB:-../src/libfaketime.so.1}" \
