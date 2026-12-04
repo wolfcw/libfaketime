@@ -600,7 +600,12 @@ static char *ft_spawn_env[FT_SPAWN_MAX_ENV];
 static long ft_spawn_secs = -1;
 static long ft_spawn_ncalls = -1;
 
+#ifdef __APPLE__
+#include <crt_externs.h>
+#define environ (*_NSGetEnviron())
+#else
 extern char **environ;
+#endif
 
 static void parse_spawn_limits(void)
 {
