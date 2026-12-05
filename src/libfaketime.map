@@ -1,3 +1,5 @@
+#include <features.h>
+
 GLIBC_2.2 {
   global:
 
@@ -6,7 +8,7 @@ GLIBC_2.2 {
 };
 
 GLIBC_2.3.3 {
-  # Changed timer_t.
+  /* Changed timer_t. */
   timer_gettime; timer_settime;
 } GLIBC_2.2;
 
@@ -14,6 +16,7 @@ GLIBC_2.17 {
   timerfd_create;
 };
 
+#ifdef __GLIBC__
 GLIBC_2.30 {
   global: sem_clockwait;
 };
@@ -21,10 +24,13 @@ GLIBC_2.30 {
 GLIBC_2.34 {
   global: __clock_gettime64; __time64; sem_clockwait;
 } GLIBC_2.30;
+#endif
 
-# The pthread_cond_* symbols get their versions from .symver in libfaketime.c,
-# or stay unversioned on ARM and with FORCE_PTHREAD_NONVER, so these nodes
-# must not name them.
+/*
+ * The pthread_cond_* symbols get their versions from .symver in libfaketime.c,
+ * or stay unversioned on ARM and with FORCE_PTHREAD_NONVER, so these nodes
+ * must not name them.
+ */
 GLIBC_2.2.5 {
   local: pthread_cond_timedwait_*; pthread_cond_init_*; pthread_cond_destroy_*;
 };
