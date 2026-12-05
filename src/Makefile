@@ -162,17 +162,23 @@ LIB_LDFLAGS += -shared
 LDFLAGS += $(FAKETIME_LINK_FLAGS)
 ifneq ($(PLATFORM),SunOS)
 ifndef IS_ANDROID
-LIB_LDFLAGS += -Wl,--version-script=libfaketime.map
+LIB_LDFLAGS += -Wl,--version-script=libfaketime.map.ver
 endif
+
+# Preprocess version scripts to allow conditional definitions for symbols
+# that may not exist on all platforms (e.g. glibc vs musl).
+# lld >= 16 enables --no-undefined-version by default.
+%.map.ver: %.map
+	$(COMPILER) -E -x c -P -o $@ $<
 
 # The _TIME_BITS=64 helper deliberately omits the 32-bit glibc time64 entry
 # points listed in libfaketime.map. Its dedicated map retains the versions for
 # symbols it does provide; GNU ld accepts the extra entries, but lld rejects
 # them. The normal and MT preload libraries retain the normal version script.
 comma := ,
-TIME64_VERSION_SCRIPT = -Wl$(comma)--version-script=libfaketime.map
+TIME64_VERSION_SCRIPT = -Wl$(comma)--version-script=libfaketime.map.ver
 TIME64_LIB_LDFLAGS = $(filter-out $(TIME64_VERSION_SCRIPT),$(LIB_LDFLAGS)) \
-                     -Wl$(comma)--version-script=libfaketime-time64.map
+                     -Wl$(comma)--version-script=libfaketime-time64.map.ver
 endif
 
 ifdef IS_ANDROID
@@ -199,7 +205,7 @@ else
 TIME64_LIB =
 endif
 
-libfaketime-time64.so.1: libfaketime_time64.o ft_sem_time64.o libfaketime-time64.map
+libfaketime-time64.so.1: libfaketime_time64.o ft_sem_time64.o libfaketime-time64.map.ver
 	${CC} -o $@ ${LDFLAGS} ${TIME64_LIB_LDFLAGS} libfaketime_time64.o ft_sem_time64.o ${LDADD}
 
 libfaketime_time64.o: libfaketime.c
@@ -218,14 +224,14 @@ ft_sem.o: ft_sem.c ft_sem.h
 ${LIBS_OBJ}: libfaketime.c ft_sem.h
 	${CC} -o $@ -c ${CFLAGS} ${CPPFLAGS} ${EXTRA_FLAGS} $<
 
-%.so.${SONAME}: %.o ft_sem.o libfaketime.map
+%.so.${SONAME}: %.o ft_sem.o libfaketime.map.ver
 	${CC} -o $@ -Wl,-soname,$@ ${LDFLAGS} ${LIB_LDFLAGS} $< ft_sem.o ${LDADD}
 
 ${BINS}: faketime.c ft_sem.o ft_sem.h
 	${CC} -o $@ ${CFLAGS} ${CPPFLAGS} ${EXTRA_FLAGS} $< ft_sem.o ${LDFLAGS} ${BIN_LDFLAGS}
 
 clean:
-	@rm -f ${LIBS_OBJ} ${LIBS} ${BINS} ft_sem.o libfaketime_time64.o ft_sem_time64.o libfaketime-time64.so.1
+	@rm -f ${LIBS_OBJ} ${LIBS} ${BINS} ft_sem.o libfaketime_time64.o ft_sem_time64.o libfaketime-time64.so.1 libfaketime.map.ver libfaketime-time64.map.ver
 
 distclean: clean
 	@echo
