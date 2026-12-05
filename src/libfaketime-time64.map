@@ -1,3 +1,5 @@
+#include <features.h>
+
 GLIBC_2.2 {
   global:
   timer_gettime; timer_settime;
@@ -12,6 +14,7 @@ GLIBC_2.17 {
   timerfd_create;
 };
 
+#ifdef __GLIBC__
 GLIBC_2.30 {
   global: sem_clockwait;
 };
@@ -19,6 +22,7 @@ GLIBC_2.30 {
 GLIBC_2.34 {
   global: sem_clockwait;
 } GLIBC_2.30;
+#endif
 
 GLIBC_2.2.5 {
   local: pthread_cond_timedwait_*; pthread_cond_init_*; pthread_cond_destroy_*;
