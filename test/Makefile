@@ -141,7 +141,19 @@ futex_contract_test: futex_contract_test.c
 futex_requeue_test: futex_requeue_test.c
 	${CC} -o $@ ${CFLAGS} $<
 
-test: timetest abi_info_test shm_layout_test time64_contract_test time_ops_test clock_consistency_test set_mtime wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test timerfd_contract_test asan_preload_test fd_leak_test fd_liveness_test fd_closure_test privilege_drop_test emfile_clock_test timezone_contract_test stat_entry_points_test command_filter_thread_test rate_transition_test init_reentry.so ${RANDOM_TEST_DEP} ${FILE_TIMESTAMP_TEST_DEP} ${FAKE_PID_TEST_DEP} ${SYSCALL_TEST_DEP} ${FUTEX_TEST_DEP} functest
+# Helpers used by the functional tests. Ensure they are built before
+# functest runs.
+TEST_HELPERS = timetest abi_info_test shm_layout_test time64_contract_test \
+  time_ops_test clock_consistency_test set_mtime wait_contract_test \
+  wait_api_contract_test sem_contract_test wait_timeout_contract_test \
+  timerfd_contract_test asan_preload_test fd_leak_test fd_liveness_test \
+  fd_closure_test privilege_drop_test emfile_clock_test \
+  timezone_contract_test stat_entry_points_test command_filter_thread_test \
+  rate_transition_test init_reentry.so ${RANDOM_TEST_DEP} \
+  ${FILE_TIMESTAMP_TEST_DEP} ${FAKE_PID_TEST_DEP} ${SYSCALL_TEST_DEP} \
+  ${FUTEX_TEST_DEP}
+
+test: functest
 	@echo
 	@./abi_info_test
 	@./time64_contract_test
@@ -149,7 +161,7 @@ test: timetest abi_info_test shm_layout_test time64_contract_test time_ops_test 
 	@if [ "$(TEST_DEMO)" != 0 ]; then ./test.sh; fi
 
 # run functional tests
-functest:
+functest: ${TEST_HELPERS}
 	./testframe.sh functests
 
 %_test: %_test.c
