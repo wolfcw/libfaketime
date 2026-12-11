@@ -50,10 +50,6 @@ jobs:
           compiler: clang
           compile_flags: "-DFAKE_STAT -DFAKE_FILE_TIMESTAMPS -DFAKE_UTIME"
           sanitizer: false
-        - os: macos-15-intel
-          compiler: clang
-          compile_flags: ""
-          sanitizer: false
         - os: ubuntu-latest
           compiler: gcc
           compile_flags: "-DFAKE_FILE_TIMESTAMPS"
