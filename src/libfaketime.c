@@ -353,9 +353,11 @@ static bool command_excluded = false;
   } while (0)
 
 /* pointers to real (not faked) functions */
+#ifndef MACOS_DYLD_INTERPOSE
 static int          (*real_stat)            (const char *, struct stat *);
 static int          (*real_fstat)           (int, struct stat *);
 static int          (*real_lstat)           (const char *, struct stat *);
+#endif
 #if defined(FAKE_STAT) && !defined(MACOS_DYLD_INTERPOSE)
 static int          (*real_nftw)            (const char *,
                                               int (*)(const char *, const struct stat *, int, struct FTW *),
@@ -802,7 +804,20 @@ static bool valid_shared_header(const struct ft_shared_s *shared)
   return ft_shared_header_valid(shared);
 }
 
-#if defined(__GLIBC__) && !defined(__ANDROID__)
+#if defined(MACOS_DYLD_INTERPOSE)
+/* Use the SDK declarations to match the ABI of struct stat. On Intel
+ * macOS these may bind to $INODE64 symbols instead of the legacy ones.
+ * dyld leaves calls from the interposing image bound to the originals. */
+static int ft_real_stat(const char *path, struct stat *buf)
+{
+  return stat(path, buf);
+}
+
+static int ft_real_fstat(int fd, struct stat *buf)
+{
+  return fstat(fd, buf);
+}
+#elif defined(__GLIBC__) && !defined(__ANDROID__)
 static int ft_real_stat(const char *path, struct stat *buf)
 {
   if (real_stat != NULL)
@@ -1739,7 +1754,6 @@ static inline void fake_stat64buf (struct stat64 *buf) {
 #ifdef MACOS_DYLD_INTERPOSE
 #define STAT_HANDLER_COMMON(name, buf, fake_statbuf, ...) \
   ftpl_init(); \
-  if (!CHECK_MISSING_REAL(name)) return -1; \
   \
   int result; \
   DONT_FAKE_TIME(result = name(__VA_ARGS__)); \
@@ -3885,9 +3899,11 @@ static void ftpl_really_init(void)
 #define dlvsym(handle, symbol, version) ft_dlvsym(handle, symbol, version, symbol "@" version, ignore_list, should_debug_dlsym)
 
   /* Look up all real_* functions. NULL will mark missing ones. */
+#ifndef MACOS_DYLD_INTERPOSE
   real_stat =               dlsym(RTLD_NEXT, "stat");
   real_lstat =              dlsym(RTLD_NEXT, "lstat");
   real_fstat =              dlsym(RTLD_NEXT, "fstat");
+#endif
 #if defined(FAKE_STAT) && !defined(MACOS_DYLD_INTERPOSE)
   real_nftw =               dlsym(RTLD_NEXT, "nftw");
 #endif
