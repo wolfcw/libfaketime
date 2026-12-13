@@ -2736,7 +2736,7 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
   ftpl_init();
 
   /* sanity check */
-  if (abs_timeout == NULL)
+  if (ft_is_null_pointer(abs_timeout))
   {
     errno = EINVAL;
     return -1;
@@ -3465,7 +3465,7 @@ int gettimeofday(struct timeval *tv, void *tz)
 
   ftpl_init();
   /* sanity check */
-  if (tv == NULL)
+  if (ft_is_null_pointer(tv))
   {
     return -1;
   }
@@ -3502,7 +3502,7 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp)
   // but the approach taken wasn't thread-safe and broke in practice.)
 
   /* sanity check */
-  if (tp == NULL)
+  if (ft_is_null_pointer(tp))
   {
     errno = EFAULT;
     return -1;
@@ -3545,7 +3545,7 @@ int __clock_gettime64(clockid_t clk_id, struct __timespec64 *tp64)
   struct timespec tp;
   int result;
 
-  if (tp64 == NULL)
+  if (ft_is_null_pointer(tp64))
   {
     errno = EFAULT;
     return -1;
@@ -3605,7 +3605,7 @@ int timespec_get(struct timespec *ts, int base)
 
   ftpl_init();
   /* sanity check */
-  if (ts == NULL)
+  if (ft_is_null_pointer(ts))
   {
     return 0;
   }
