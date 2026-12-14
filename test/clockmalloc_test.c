@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1 /* Expose RTLD_DEFAULT on glibc versions that gate it. */
+#endif
+
 #include <dlfcn.h>
 #include <stdio.h>
 #include <time.h>

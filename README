@@ -3,7 +3,7 @@ libfaketime, version 0.9.14 (November 2026)
 
 ## Continuous integration coverage
 
-The required CI gates cover macOS arm64/arm64e and Linux glibc, musl,
+The GitHub Actions gates cover Linux glibc, musl,
 32-bit/time64, ARM64, Fedora, Debian, Rocky Linux, CentOS Stream, openSUSE,
 and Arch Linux. The documented C snippets are compiled and run in CI,
 including the optional deterministic-random interfaces. The
@@ -12,6 +12,8 @@ logs when a run fails.  Runtime-specific checks are deliberately optional:
 some language runtimes use vDSO or direct system calls and can bypass
 `LD_PRELOAD`/dyld interposition.  Such a bypass is reported as a compatibility
 limitation rather than treated as proof of a core libfaketime failure.
+
+Run macOS arm64/arm64e tests locally with `make TEST_DEMO=0 test`.
 
 For a local bounded Linux run, use `test/docker_baseline.sh` with a compatible
 image, for example `gcc:13-bookworm`.  Set `DOCKER_PLATFORM=linux/amd64` when

@@ -1,7 +1,7 @@
 # Compatibility test matrix
 
-The mandatory matrix keeps macOS and Linux on equal footing for the common
-clock, configuration, process, and lifecycle contracts.
+Run the common clock, configuration, process, and lifecycle tests on native
+macOS locally. GitHub Actions runs the Linux jobs.
 
 | Target | Required mode | Additional coverage |
 | --- | --- | --- |
@@ -72,11 +72,11 @@ separate from compiler or libc feature probes: a successful link does not prove
 that the dynamic loader can safely initialize the interposer.
 
 When adding a runtime-specific regression, first add a minimal C or shell
-reproducer under `test/` and run it on both the native macOS job and at least
-one glibc and one musl Linux job. Keep launch timeouts bounded and avoid
-asserting distribution-specific diagnostic text. Runtime integrations that
-need an interpreter, GUI, or proprietary loader remain informational until a
-portable CI fixture is available.
+reproducer under `test/` and run it locally on native macOS and on at least
+one glibc and one musl Linux target where applicable. Keep launch timeouts
+bounded and avoid asserting distribution-specific diagnostic text. Runtime
+integrations that need an interpreter, GUI, or proprietary loader remain
+informational until a portable CI fixture is available.
 
 ## Optional runtime integrations
 
