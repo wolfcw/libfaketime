@@ -3898,6 +3898,16 @@ static void ftpl_really_init(void)
 #define dlsym(handle, symbol) ft_dlvsym(handle, symbol, NULL, symbol, ignore_list, should_debug_dlsym)
 #define dlvsym(handle, symbol, version) ft_dlvsym(handle, symbol, version, symbol "@" version, ignore_list, should_debug_dlsym)
 
+#ifndef __APPLE__
+  /* Failed optional lookups can allocate in the loader. Have the real
+   * clock ready first in case the allocator calls clock_gettime (#577). */
+  real_clock_gettime = dlsym(RTLD_NEXT, "__clock_gettime");
+  if (real_clock_gettime == NULL)
+  {
+    real_clock_gettime = dlsym(RTLD_NEXT, "clock_gettime");
+  }
+#endif
+
   /* Look up all real_* functions. NULL will mark missing ones. */
 #ifndef MACOS_DYLD_INTERPOSE
   real_stat =               dlsym(RTLD_NEXT, "stat");
@@ -4027,11 +4037,6 @@ static void ftpl_really_init(void)
   real_clock_get_time =     dlsym(RTLD_NEXT, "clock_get_time");
   real_clock_gettime  =     apple_clock_gettime;
 #else
-  real_clock_gettime  =     dlsym(RTLD_NEXT, "__clock_gettime");
-  if (NULL == real_clock_gettime)
-  {
-    real_clock_gettime  =   dlsym(RTLD_NEXT, "clock_gettime");
-  }
 #ifdef __GLIBC__
   real_clock_gettime64 =    dlsym(RTLD_NEXT, "clock_gettime64");
   if (NULL == real_clock_gettime64)

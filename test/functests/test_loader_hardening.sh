@@ -64,4 +64,25 @@ run()
   echo "out=$iterations repeated loader initialization runs completed - ok"
 
   echo "out=1 fork/exec and constructor re-entry are covered by lifecycle tests - ok"
+
+  if [ "$PLATFORM" = "linuxlike" ] &&
+     [ -x ./clockmalloc_test ] && [ -f ./clockmalloc_probe.so ]; then
+    run_testcase allocator_clock_reentry
+  fi
+}
+
+allocator_clock_reentry()
+{
+  typeset library preload
+  for library in ../src/libfaketime.so.1 ../src/libfaketimeMT.so.1; do
+    for preload in "$library:./clockmalloc_probe.so" "./clockmalloc_probe.so:$library"; do
+      if ! timeout 10s env -u FAKETIME_IGNORE_SYMBOLS -u FAKETIME_DEBUG_DLSYM \
+        TZ=UTC FAKETIME='2020-06-15 12:00:00' LD_PRELOAD="$preload" \
+        ./clockmalloc_test; then
+        echo "out=$preload allocator startup and frozen clock - bad"
+        return 1
+      fi
+    done
+  done
+  echo "out=1 allocator startup and frozen clock passed in both preload orders - ok"
 }

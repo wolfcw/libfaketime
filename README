@@ -127,6 +127,25 @@ documentation whether it can be achieved by using libfaketime directly.
   use FAKETIME_DONT_FAKE_MONOTONIC when the runtime requires a real monotonic
   clock. Such limitations are compatibility constraints, not a security boundary.
 
+* Allocator startup on glibc (issues #130 and #577): A failed symbol lookup
+  during initialization can allocate memory. If an allocator such as jemalloc
+  or tcmalloc reads the clock during that allocation, affected builds can
+  hang or fail before the application starts.
+
+  Set FAKETIME_DEBUG_DLSYM=1 on a short-lived diagnostic command to print
+  failed lookups. Use the same libfaketime build and preload order as the
+  affected application. If that application aborts before printing the full
+  list, start with a simple dynamically linked command:
+
+    LD_PRELOAD=/path/to/libfaketime.so.1 FAKETIME='+0' \
+      FAKETIME_DEBUG_DLSYM=1 /usr/bin/true
+
+  To skip a confirmed missing lookup, set FAKETIME_IGNORE_SYMBOLS to the
+  comma-separated names printed after "Cannot find symbol: ". Keep version
+  suffixes such as @GLIBC_2.2 and omit spaces between names. Recheck the list
+  for each libc and build. Skipping a symbol that would resolve can disable
+  that API or change which implementation libfaketime uses.
+
 * CLOCK_MONOTONIC test: Running "make test" performs a series of tests after
   successful compilation of the libfaketime library. On some platforms, the
   "CLOCK_MONOTONIC test" will apparently hang forever. If and only if this
