@@ -39,6 +39,24 @@ struct system_time_s
 #endif
 };
 
+/*
+ * Test whether a caller-provided output pointer is NULL.
+ *
+ * libfaketime defines functions such as clock_gettime() that glibc declares
+ * with __nonnull((2)).  When the compiler sees the NULL comparison in the
+ * body of our definition it assumes the pointer cannot be NULL and removes
+ * the check entirely, so a NULL argument ends up being forwarded to the real
+ * function, which dereferences it and crashes (e.g. in the vDSO).  Going
+ * through a volatile copy keeps the comparison observable so that we can
+ * return the documented error instead of faulting.
+ */
+static inline bool ft_is_null_pointer(const void *p)
+{
+  const void * volatile q = p;
+
+  return q == NULL;
+}
+
 /* Fixed-width time representation for shared memory (arch-independent) */
 struct ft_shared_time_s
 {
