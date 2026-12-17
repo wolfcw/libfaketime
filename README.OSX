@@ -21,6 +21,9 @@ Installing and using libfaketime on macOS is slightly different than
 on Linux. Please make sure to read the README file for general
 setup and usage, and refer to this file only about macOS specifics.
 
+The optional TCP time-control listener is described in README.md. Its macOS
+build and runtime behavior have not yet been verified on a native macOS host.
+
 
 1) Installing libfaketime on macOS
 ----------------------------------

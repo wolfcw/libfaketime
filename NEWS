@@ -2,6 +2,9 @@ List of changes for v0.9.14 (November 2026)
 ============================================
 
 Since 0.9.13:
+    - Added an optional IPv4 TCP listener for runtime time specifications and
+      STOP_FAKING, with bounded clients and queued frames; see README.md for
+      protocol, precedence, security, and platform limitations.
     - Added the wrapper's --freeze mode, which resolves user-friendly date
       syntax once and then uses the resulting absolute timestamp.
     - Fixed glibc >= 2.33 stat-entry-point coverage so stat64, lstat64,
