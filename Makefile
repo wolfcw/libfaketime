@@ -21,7 +21,7 @@ install:
 	$(MAKE) $(SELECTOR) -C src install
 	$(MAKE) $(SELECTOR) -C man install
 	$(INSTALL) -dm0755 "${DESTDIR}${PREFIX}/share/doc/faketime/"
-	$(INSTALL) -m0644 README "${DESTDIR}${PREFIX}/share/doc/faketime/README"
+	$(INSTALL) -m0644 README.md "${DESTDIR}${PREFIX}/share/doc/faketime/README"
 	$(INSTALL) -m0644 NEWS "${DESTDIR}${PREFIX}/share/doc/faketime/NEWS"
 
 uninstall:

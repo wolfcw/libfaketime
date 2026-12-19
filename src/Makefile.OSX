@@ -79,7 +79,7 @@ BINS = faketime
 all: ${LIBS} ${BINS}
 
 ifeq ($(ARCH),arm64)
-libfaketime.${SONAME}.dylib: libfaketime.c ft_sem.c
+libfaketime.${SONAME}.dylib: libfaketime.c ft_sem.c ft_remote.h
 	${CC} -o libfaketime.arm64e.dylib ${CFLAGS} -arch arm64e -fptrauth-calls -fptrauth-returns ${LDFLAGS} ${LIB_LDFLAGS} -install_name ${PREFIX}/lib/faketime/$@ libfaketime.c ft_sem.c
 	${CC} -o libfaketime.arm64.dylib ${CFLAGS} -arch arm64 ${LDFLAGS} ${LIB_LDFLAGS} -install_name ${PREFIX}/lib/faketime/$@ libfaketime.c ft_sem.c
 	lipo -create -output $@ libfaketime.arm64e.dylib libfaketime.arm64.dylib
@@ -89,7 +89,7 @@ faketime: faketime.c ft_sem.c
 	${CC} -o $@ ${CFLAGS} -arch arm64e -arch arm64 ${LDFLAGS} faketime.c ft_sem.c
 
 else
-libfaketime.${SONAME}.dylib: libfaketime.c ft_sem.c
+libfaketime.${SONAME}.dylib: libfaketime.c ft_sem.c ft_remote.h
 	${CC} -o $@ ${CFLAGS} ${LDFLAGS} ${LIB_LDFLAGS} -install_name ${PREFIX}/lib/faketime/$@ libfaketime.c ft_sem.c
 
 faketime: faketime.c ft_sem.c

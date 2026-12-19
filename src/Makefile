@@ -208,7 +208,7 @@ endif
 libfaketime-time64.so.1: libfaketime_time64.o ft_sem_time64.o libfaketime-time64.map.ver
 	${CC} -o $@ ${LDFLAGS} ${TIME64_LIB_LDFLAGS} libfaketime_time64.o ft_sem_time64.o ${LDADD}
 
-libfaketime_time64.o: libfaketime.c
+libfaketime_time64.o: libfaketime.c ft_remote.h
 	${CC} -o $@ -c ${TIME64_CFLAGS} $<
 
 ft_sem_time64.o: ft_sem.c
@@ -221,7 +221,7 @@ libfaketimeMT.o: EXTRA_FLAGS := -DPTHREAD_SINGLETHREADED_TIME
 ft_sem.o: ft_sem.c ft_sem.h
 	${CC} -o $@ -c ${CFLAGS} ${CPPFLAGS} $<
 
-${LIBS_OBJ}: libfaketime.c ft_sem.h
+${LIBS_OBJ}: libfaketime.c ft_sem.h ft_remote.h
 	${CC} -o $@ -c ${CFLAGS} ${CPPFLAGS} ${EXTRA_FLAGS} $<
 
 %.so.${SONAME}: %.o ft_sem.o libfaketime.map.ver
