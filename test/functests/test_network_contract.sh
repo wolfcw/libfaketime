@@ -25,15 +25,13 @@ run()
 
 network_case()
 {
-  typeset scenario="$1" library output status failed=0
-  typeset -a libraries
+  typeset scenario="$1" library output status failed=0 libraries
   if [ "${FAKETIME_NETWORK_BOTH_VARIANTS:-0}" = 1 ]; then
-    libraries=("${FAKETIME_NETWORK_LIBDIR:-../src}/libfaketime.so.1"
-               "${FAKETIME_NETWORK_LIBDIR:-../src}/libfaketimeMT.so.1")
+    libraries="${FAKETIME_NETWORK_LIBDIR:-../src}/libfaketime.so.1 ${FAKETIME_NETWORK_LIBDIR:-../src}/libfaketimeMT.so.1"
   else
-    libraries=("${FAKETIME_TESTLIB:-../src/libfaketime.so.1}")
+    libraries="${FAKETIME_TESTLIB:-../src/libfaketime.so.1}"
   fi
-  for library in "${libraries[@]}"; do
+  for library in $libraries; do
     output=$(env -u LD_PRELOAD -u FAKETIME FAKETIME_TESTLIB="$library" \
       timeout -k 2s 20s ./network_contract_test "$scenario" 2>&1)
     status=$?
