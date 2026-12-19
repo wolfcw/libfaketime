@@ -1,3 +1,11 @@
+Unreleased changes
+==================
+
+Since 0.9.14:
+    - Added an optional IPv4 TCP listener for runtime time specifications and
+      STOP_FAKING, with bounded clients and queued frames; see README.md for
+      protocol, precedence, security, and platform limitations.
+
 List of changes for v0.9.14 (November 2026)
 ============================================
 
