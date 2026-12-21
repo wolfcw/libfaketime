@@ -352,6 +352,165 @@ static bool command_excluded = false;
     dont_fake_thread = dont_fake_orig; \
   } while (0)
 
+/*
+ * FAKETIME_EXCLUDE_LIBS: callers inside the listed shared objects get the real
+ * time. The immediate caller is identified by the return address of the
+ * exported time function; dladdr() maps it to a shared object once per call
+ * site, and the answer is kept in a lock-free table shared by all threads.
+ */
+#define FT_EXCLUDE_LIBS_MAX 32
+#define FT_CALLER_CACHE_SIZE 512 /* must be a power of two */
+
+enum ft_caller_decision
+{
+  FT_CALLER_UNKNOWN = 0,
+  FT_CALLER_FAKED = 1,
+  FT_CALLER_EXCLUDED = 2
+};
+
+static char *exclude_libs_buffer = NULL;
+static const char *exclude_libs[FT_EXCLUDE_LIBS_MAX];
+static size_t exclude_libs_count = 0;
+static bool exclude_libs_enabled = false;
+static bool exclude_libs_debug = false;
+static uintptr_t caller_cache_keys[FT_CALLER_CACHE_SIZE];
+static unsigned char caller_cache_decisions[FT_CALLER_CACHE_SIZE];
+static bool caller_cache_full_reported = false;
+static __thread bool caller_lookup_active = false;
+
+static void parse_exclude_libs(const char *value)
+{
+  char *entry, *saveptr;
+
+  exclude_libs_buffer = strdup(value);
+  if (exclude_libs_buffer == NULL)
+  {
+    fprintf(stderr, "Error: Could not copy the environment variable value.\n");
+    exit(EXIT_FAILURE);
+  }
+
+  entry = strtok_r(exclude_libs_buffer, ",", &saveptr);
+  while (entry != NULL)
+  {
+    if (exclude_libs_count == FT_EXCLUDE_LIBS_MAX)
+    {
+      fprintf(stderr, "libfaketime: FAKETIME_EXCLUDE_LIBS lists more than %d libraries; "
+              "ignoring the rest\n", FT_EXCLUDE_LIBS_MAX);
+      break;
+    }
+    exclude_libs[exclude_libs_count++] = entry;
+    entry = strtok_r(NULL, ",", &saveptr);
+  }
+  exclude_libs_enabled = (exclude_libs_count > 0);
+}
+
+/* An entry matches the object's file name exactly, or as a prefix followed by
+ * a dot, so "libssl.so" matches "libssl.so.3". */
+static bool lib_name_excluded(const char *path)
+{
+  const char *base = strrchr(path, '/');
+  size_t i;
+
+  base = (base != NULL) ? base + 1 : path;
+  for (i = 0; i < exclude_libs_count; i++)
+  {
+    size_t len = strlen(exclude_libs[i]);
+    if (strncmp(base, exclude_libs[i], len) == 0
+        && (base[len] == '\0' || base[len] == '.'))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static unsigned char lookup_caller(const void *return_address)
+{
+  Dl_info info;
+  bool excluded = false;
+
+  caller_lookup_active = true;
+  DONT_FAKE_TIME(
+    if (dladdr(return_address, &info) != 0 && info.dli_fname != NULL)
+    {
+      excluded = lib_name_excluded(info.dli_fname);
+    }
+  );
+  caller_lookup_active = false;
+
+  if (excluded && exclude_libs_debug)
+  {
+    fprintf(stderr, "libfaketime: real time for caller %p in %s\n",
+            return_address, info.dli_fname);
+  }
+  return excluded ? FT_CALLER_EXCLUDED : FT_CALLER_FAKED;
+}
+
+static bool ft_caller_excluded(const void *return_address)
+{
+  uintptr_t key = (uintptr_t)return_address;
+  size_t slot, probe;
+  unsigned char decision;
+
+  /* Calls made while faking is already off, or from inside a lookup (an
+   * allocator that reads the clock, for example), need no decision. */
+  if (!exclude_libs_enabled || dont_fake_thread || caller_lookup_active || key == 0)
+  {
+    return false;
+  }
+
+  slot = (size_t)((key ^ (key >> 16)) * 0x9E3779B1u) & (FT_CALLER_CACHE_SIZE - 1);
+  for (probe = 0; probe < FT_CALLER_CACHE_SIZE; probe++)
+  {
+    uintptr_t current = __atomic_load_n(&caller_cache_keys[slot], __ATOMIC_ACQUIRE);
+
+    if (current == 0)
+    {
+      uintptr_t expected = 0;
+      decision = lookup_caller(return_address);
+      if (__atomic_compare_exchange_n(&caller_cache_keys[slot], &expected, key, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+          || expected == key)
+      {
+        __atomic_store_n(&caller_cache_decisions[slot], decision, __ATOMIC_RELEASE);
+        return decision == FT_CALLER_EXCLUDED;
+      }
+      current = expected; /* another call site took the slot; keep probing */
+    }
+
+    if (current == key)
+    {
+      decision = __atomic_load_n(&caller_cache_decisions[slot], __ATOMIC_ACQUIRE);
+      if (decision == FT_CALLER_UNKNOWN)
+      {
+        /* The thread that claimed the slot has not stored its answer yet. */
+        decision = lookup_caller(return_address);
+      }
+      return decision == FT_CALLER_EXCLUDED;
+    }
+    slot = (slot + 1) & (FT_CALLER_CACHE_SIZE - 1);
+  }
+
+  if (exclude_libs_debug
+      && !__atomic_exchange_n(&caller_cache_full_reported, true, __ATOMIC_RELAXED))
+  {
+    fprintf(stderr, "libfaketime: FAKETIME_EXCLUDE_LIBS call site cache is full\n");
+  }
+  return lookup_caller(return_address) == FT_CALLER_EXCLUDED;
+}
+
+/* Used at the top of each exported function that reads the current time: for
+ * a caller in an excluded library, run the same call with faking turned off. */
+#define RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(type, call)       \
+  do {                                                        \
+    if (ft_caller_excluded(__builtin_return_address(0)))      \
+    {                                                         \
+      type real_time_result;                                  \
+      DONT_FAKE_TIME(real_time_result = (call));              \
+      return real_time_result;                                \
+    }                                                         \
+  } while (0)
+
 /* pointers to real (not faked) functions */
 #ifndef MACOS_DYLD_INTERPOSE
 static int          (*real_stat)            (const char *, struct stat *);
@@ -3372,6 +3531,7 @@ time_t time(time_t *time_tptr)
   int result;
 
   ftpl_init();
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(time_t, time(time_tptr));
 #ifdef MACOS_DYLD_INTERPOSE
   DONT_FAKE_TIME(result = (*clock_gettime)(CLOCK_REALTIME, &tp));
 #else
@@ -3402,6 +3562,7 @@ int macos_ftime(struct timeb *tb)
 
   /* Check whether we've got a pointer to the real ftime() function yet */
   if (!CHECK_MISSING_REAL(ftime)) return 0;
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, (*ftime)(tb));
 
   DONT_FAKE_TIME(result = (*ftime)(tb));
   if (result == -1)
@@ -3430,6 +3591,7 @@ int ftime(struct timeb *tb)
     return 0;
 
   if (!CHECK_MISSING_REAL(ftime)) return 0;
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, (*real_ftime)(tb));
 
   DONT_FAKE_TIME(result = (*real_ftime)(tb));
   if (result == -1)
@@ -3464,6 +3626,7 @@ int gettimeofday(struct timeval *tv, void *tz)
   int result;
 
   ftpl_init();
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, gettimeofday(tv, tz));
   /* sanity check */
   if (ft_is_null_pointer(tv))
   {
@@ -3497,6 +3660,7 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp)
   int result;
 
   ftpl_init();
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, clock_gettime(clk_id, tp));
   // If ftpl_init ends up recursing, pthread_once will deadlock.
   // (Previously we attempted to detect this situation, and bomb out,
   // but the approach taken wasn't thread-safe and broke in practice.)
@@ -3545,6 +3709,8 @@ int __clock_gettime64(clockid_t clk_id, struct __timespec64 *tp64)
   struct timespec tp;
   int result;
 
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, __clock_gettime64(clk_id, tp64));
+
   if (ft_is_null_pointer(tp64))
   {
     errno = EFAULT;
@@ -3563,6 +3729,8 @@ int __gettimeofday64(struct __timeval64 *tv64, void *tz)
   struct timeval tv;
   int result;
 
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, __gettimeofday64(tv64, tz));
+
   result = gettimeofday(&tv, tz);
   tv64->tv_sec = tv.tv_sec;
   tv64->tv_usec = tv.tv_usec;
@@ -3577,6 +3745,8 @@ uint64_t __time64(uint64_t *write_out)
   struct timespec tp;
   uint64_t output;
   int error;
+
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(uint64_t, __time64(write_out));
 
   error = clock_gettime(CLOCK_REALTIME, &tp);
   if (error == -1)
@@ -3604,6 +3774,7 @@ int timespec_get(struct timespec *ts, int base)
   int result;
 
   ftpl_init();
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, timespec_get(ts, base));
   /* sanity check */
   if (ft_is_null_pointer(ts))
   {
@@ -4214,6 +4385,13 @@ static void ftpl_really_init(void)
       fprintf(stderr, "Error: Could not copy the environment variable value.\n");
       exit(EXIT_FAILURE);
     }
+  }
+
+  /* Callers inside these shared objects get the real time */
+  if ((tmp_env = getenv("FAKETIME_EXCLUDE_LIBS")) != NULL && !command_excluded)
+  {
+    exclude_libs_debug = (getenv("FAKETIME_DEBUG") != NULL);
+    parse_exclude_libs(tmp_env);
   }
 
   if ((tmp_env = getenv("FAKETIME_START_AFTER_SECONDS")) != NULL)
@@ -5013,6 +5191,8 @@ int clock_get_time(clock_serv_t clock_serv, mach_timespec_t *cur_timeclockid_t)
   int result;
   struct timespec ts;
 
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, clock_get_time(clock_serv, cur_timeclockid_t));
+
   if (cur_timeclockid_t == NULL)
   {
     return KERN_INVALID_ARGUMENT;
@@ -5048,6 +5228,8 @@ int __gettimeofday(struct timeval *tv, void *tz)
 {
   int result;
 
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, __gettimeofday(tv, tz));
+
   /* sanity check */
   if (tv == NULL)
   {
@@ -5071,6 +5253,8 @@ int __gettimeofday(struct timeval *tv, void *tz)
 int __clock_gettime(clockid_t clk_id, struct timespec *tp)
 {
   int result;
+
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, __clock_gettime(clk_id, tp));
 
   /* sanity check */
   if (tp == NULL)
@@ -5108,6 +5292,8 @@ time_t __time(time_t *time_tptr)
   struct timespec tp;
   int result;
 
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(time_t, __time(time_tptr));
+
   DONT_FAKE_TIME(result = (*real_clock_gettime)(CLOCK_REALTIME, &tp));
   if (result == -1) return -1;
 
@@ -5126,6 +5312,8 @@ int __ftime(struct timeb *tb)
 {
   struct timespec tp;
   int result;
+
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, __ftime(tb));
 
   /* sanity check */
   if (tb == NULL)
