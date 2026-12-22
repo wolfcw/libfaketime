@@ -51,6 +51,12 @@
 #include <errno.h>
 #include <string.h>
 #include <semaphore.h>
+#if defined FAKE_PTHREAD && defined __linux__ && defined __has_include
+#if __has_include(<threads.h>)
+#include <threads.h>
+#define FAKE_C11_THREADS
+#endif
+#endif
 #include <sys/mman.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -567,6 +573,9 @@ static int          (*real___clock_gettime)   (clockid_t clk_id, struct timespec
 static int          (*real_pthread_cond_timedwait_225)  (pthread_cond_t *, pthread_mutex_t*, struct timespec *);
 static int          (*real_pthread_cond_timedwait_232)  (pthread_cond_t *, pthread_mutex_t*, struct timespec *);
 static int          (*real_pthread_cond_init_232) (pthread_cond_t *restrict, const pthread_condattr_t *restrict);
+#ifdef FAKE_C11_THREADS
+static int          (*real_cnd_timedwait) (cnd_t *restrict, mtx_t *restrict, const struct timespec *restrict);
+#endif
 static int          (*real_pthread_cond_destroy_232) (pthread_cond_t *);
 static pthread_rwlock_t monotonic_conds_lock;
 #endif
@@ -4417,6 +4426,9 @@ static void ftpl_really_init(void)
   {
     real_pthread_cond_destroy_232 =  dlsym(RTLD_NEXT, "pthread_cond_destroy");
   }
+#ifdef FAKE_C11_THREADS
+  real_cnd_timedwait = dlsym(RTLD_NEXT, "cnd_timedwait");
+#endif
 
   if (pthread_rwlock_init(&monotonic_conds_lock,NULL) != 0) {
     fprintf(stderr,"monotonic_conds_lock init failed\n");
@@ -5973,6 +5985,45 @@ int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const s
   return pthread_cond_timedwait_common(cond, mutex, abstime, FT_COMPAT_GLIBC_2_3_2);
 }
 #endif /* __ANDROID__ */
+
+#ifdef FAKE_C11_THREADS
+/* cnd_timedwait
+
+   A C11 condition variable measures its deadline against TIME_UTC, that is
+   CLOCK_REALTIME. glibc and musl implement cnd_timedwait with an internal
+   call to pthread_cond_timedwait, which the wrapper above never sees, so the
+   faked deadline would reach the kernel unchanged: with a fake time in the
+   past every wait times out at once, and callers that retry until a
+   deadline (librdkafka's cnd_timedwait_ms) spin; with one in the future the
+   wait blocks for the whole offset. Convert it to real time the same way.
+*/
+int cnd_timedwait(cnd_t *restrict cond, mtx_t *restrict mutex, const struct timespec *restrict time_point)
+{
+  struct timespec realtime, faketime, tdiff, tdiff_actual, real_time_point;
+  int result;
+
+  ftpl_init();
+  if (!CHECK_MISSING_REAL(cnd_timedwait)) return thrd_error;
+  if (time_point == NULL)
+    return (*real_cnd_timedwait)(cond, mutex, time_point);
+
+  DONT_FAKE_TIME(result = (*real_clock_gettime)(CLOCK_REALTIME, &realtime));
+  if (result == -1)
+    return thrd_error;
+  faketime = realtime;
+  (void)fake_clock_gettime(CLOCK_REALTIME, &faketime);
+
+  timespecsub(time_point, &faketime, &tdiff);
+  if (user_rate_set)
+    timespecmul(&tdiff, 1.0 / user_rate, &tdiff_actual);
+  else
+    tdiff_actual = tdiff;
+  timespecadd(&realtime, &tdiff_actual, &real_time_point);
+
+  DONT_FAKE_TIME(result = (*real_cnd_timedwait)(cond, mutex, &real_time_point));
+  return result;
+}
+#endif /* FAKE_C11_THREADS */
 
 #endif
 

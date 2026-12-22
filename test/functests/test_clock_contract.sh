@@ -25,6 +25,10 @@ run()
 	run_testcase semaphore_deadlines
 	run_testcase semaphore_deadlines_absolute
 	run_testcase semaphore_deadlines_rate
+	run_testcase c11_deadlines_past
+	run_testcase c11_deadlines_future
+	run_testcase c11_deadlines_absolute
+	run_testcase c11_deadlines_rate
 	run_testcase positive_poll_timeout
 	run_testcase select_timeout_contract
 }
@@ -75,6 +79,41 @@ semaphore_deadlines_with_config()
 	result=$(fakecmd "$1" ./sem_contract_test)
 	asserteq "$result" "semaphore realtime, monotonic, and null handling passed" \
 		"semaphore timed-wait contract should be preserved"
+}
+
+c11_deadlines_past()
+{
+	c11_deadlines_with_config "-30d"
+}
+
+c11_deadlines_future()
+{
+	c11_deadlines_with_config "+30d"
+}
+
+c11_deadlines_absolute()
+{
+	c11_deadlines_with_config "2030-01-01 00:00:00"
+}
+
+c11_deadlines_rate()
+{
+	c11_deadlines_with_config "+0 x2"
+}
+
+c11_deadlines_with_config()
+{
+	typeset result
+	if [ "$PLATFORM" = "mac" ]; then
+		echo "out=skip C11 threads are unavailable on macOS - ok"
+		return 0
+	fi
+	result=$(FAKETIME_DONT_FAKE_MONOTONIC=1 fakecmd "$1" ./cnd_contract_test)
+	case "$result" in
+	"cnd_timedwait unavailable") echo "out=skip $result - ok" ;;
+	*) asserteq "$result" "cnd_timedwait deadlines passed" \
+		"C11 timed waits should use the faked clock's deadline" ;;
+	esac
 }
 
 realtime_absolute_value()
