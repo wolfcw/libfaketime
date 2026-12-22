@@ -51,6 +51,12 @@
 #include <errno.h>
 #include <string.h>
 #include <semaphore.h>
+#if defined FAKE_PTHREAD && defined __linux__ && defined __has_include
+#if __has_include(<threads.h>)
+#include <threads.h>
+#define FAKE_C11_THREADS
+#endif
+#endif
 #include <sys/mman.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -315,6 +321,26 @@ struct utimbuf {
 #include <sys/random.h>
 #endif
 
+#if defined(__GLIBC__) && __TIMESIZE == 32
+#if defined(__USE_TIME_BITS64) || defined(__USE_TIME64_REDIRECTS)
+#define FT_GLIBC_TIME64_NATIVE
+#else
+#define FT_GLIBC_TIME64_COMPAT
+/* glibc's time64 timespec on a platform whose default time_t is 32 bits. */
+struct ft_glibc_timespec64
+{
+  int64_t tv_sec;
+#if __BYTE_ORDER == __BIG_ENDIAN
+  int32_t : 32;
+#endif
+  int32_t tv_nsec;
+#if __BYTE_ORDER == __LITTLE_ENDIAN
+  int32_t : 32;
+#endif
+};
+#endif
+#endif
+
 /* These are glibc-internal ABI types used by the 32-bit time64 wrappers. */
 #ifdef __GLIBC__
 struct __timespec64
@@ -567,6 +593,12 @@ static int          (*real___clock_gettime)   (clockid_t clk_id, struct timespec
 static int          (*real_pthread_cond_timedwait_225)  (pthread_cond_t *, pthread_mutex_t*, struct timespec *);
 static int          (*real_pthread_cond_timedwait_232)  (pthread_cond_t *, pthread_mutex_t*, struct timespec *);
 static int          (*real_pthread_cond_init_232) (pthread_cond_t *restrict, const pthread_condattr_t *restrict);
+#ifdef FAKE_C11_THREADS
+static int          (*real_cnd_timedwait) (cnd_t *restrict, mtx_t *restrict, const struct timespec *restrict);
+#ifdef FT_GLIBC_TIME64_COMPAT
+static int          (*real_cnd_timedwait64) (cnd_t *, mtx_t *, const struct ft_glibc_timespec64 *);
+#endif
+#endif
 static int          (*real_pthread_cond_destroy_232) (pthread_cond_t *);
 static pthread_rwlock_t monotonic_conds_lock;
 #endif
@@ -3823,6 +3855,22 @@ int timespec_get(struct timespec *ts, int base)
 }
 #endif
 
+#if defined(TIME_UTC) && defined(FT_GLIBC_TIME64_COMPAT)
+int __timespec_get64(struct ft_glibc_timespec64 *ts, int base)
+{
+  struct timespec now;
+
+  ftpl_init();
+  RETURN_REAL_TIME_FOR_EXCLUDED_CALLER(int, __timespec_get64(ts, base));
+  if (base != TIME_UTC || ts == NULL || clock_gettime(CLOCK_REALTIME, &now) != 0)
+    return 0;
+
+  ts->tv_sec = now.tv_sec;
+  ts->tv_nsec = now.tv_nsec;
+  return TIME_UTC;
+}
+#endif
+
 
 /*
  *      =======================================================================
@@ -4291,11 +4339,15 @@ static void ftpl_really_init(void)
 #ifndef __APPLE__
   /* Failed optional lookups can allocate in the loader. Have the real
    * clock ready first in case the allocator calls clock_gettime (#577). */
+#ifdef FT_GLIBC_TIME64_NATIVE
+  real_clock_gettime = dlsym(RTLD_NEXT, "__clock_gettime64");
+#else
   real_clock_gettime = dlsym(RTLD_NEXT, "__clock_gettime");
   if (real_clock_gettime == NULL)
   {
     real_clock_gettime = dlsym(RTLD_NEXT, "clock_gettime");
   }
+#endif
 #endif
 
   /* Look up all real_* functions. NULL will mark missing ones. */
@@ -4334,7 +4386,11 @@ static void ftpl_really_init(void)
   real_ftime =              dlsym(RTLD_NEXT, "ftime");
 #endif
 #ifdef TIME_UTC
+#ifdef FT_GLIBC_TIME64_NATIVE
+  real_timespec_get =       dlsym(RTLD_NEXT, "__timespec_get64");
+#else
   real_timespec_get =       dlsym(RTLD_NEXT, "timespec_get");
+#endif
 #endif
 #ifdef FAKE_FILE_TIMESTAMPS
   real_utimes  =            dlsym(RTLD_NEXT, "utimes");
@@ -4417,6 +4473,16 @@ static void ftpl_really_init(void)
   {
     real_pthread_cond_destroy_232 =  dlsym(RTLD_NEXT, "pthread_cond_destroy");
   }
+#ifdef FAKE_C11_THREADS
+#ifdef FT_GLIBC_TIME64_NATIVE
+  real_cnd_timedwait = dlsym(RTLD_NEXT, "__cnd_timedwait64");
+#else
+  real_cnd_timedwait = dlsym(RTLD_NEXT, "cnd_timedwait");
+#ifdef FT_GLIBC_TIME64_COMPAT
+  real_cnd_timedwait64 = dlsym(RTLD_NEXT, "__cnd_timedwait64");
+#endif
+#endif
+#endif
 
   if (pthread_rwlock_init(&monotonic_conds_lock,NULL) != 0) {
     fprintf(stderr,"monotonic_conds_lock init failed\n");
@@ -5973,6 +6039,109 @@ int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const s
   return pthread_cond_timedwait_common(cond, mutex, abstime, FT_COMPAT_GLIBC_2_3_2);
 }
 #endif /* __ANDROID__ */
+
+#ifdef FAKE_C11_THREADS
+/* libc can implement C11 waits without calling our pthread wrapper. Convert
+ * the deadline from the faked TIME_UTC clock before calling libc directly. */
+static bool cnd_realtime_deadline(int64_t seconds, long nanoseconds,
+                                  int64_t *real_seconds, long *real_nanoseconds)
+{
+  struct timespec realtime, faketime;
+  long double remaining, whole_seconds;
+  long nsec;
+  int result;
+
+  if (!CHECK_MISSING_REAL(clock_gettime))
+    return false;
+  DONT_FAKE_TIME(result = (*real_clock_gettime)(CLOCK_REALTIME, &realtime));
+  if (result != 0)
+    return false;
+
+  faketime = realtime;
+  if (fake_clock_gettime(CLOCK_REALTIME, &faketime) != 0)
+    return false;
+
+  /* Work on the difference, keeping the seconds wide even when time_t is
+   * 32 bits. Normalize before adding the result to the real clock. */
+  remaining = (long double)seconds - faketime.tv_sec +
+              (long double)(nanoseconds - faketime.tv_nsec) / SEC_TO_nSEC;
+  if (user_rate_set)
+    remaining /= (long double)user_rate;
+  if (!isfinite(remaining))
+    return false;
+
+  whole_seconds = floorl(remaining);
+  nsec = realtime.tv_nsec + (long)((remaining - whole_seconds) * SEC_TO_nSEC);
+  if (nsec >= SEC_TO_nSEC)
+  {
+    nsec -= SEC_TO_nSEC;
+    whole_seconds++;
+  }
+  whole_seconds += realtime.tv_sec;
+  if (whole_seconds < -0x1p63L || whole_seconds >= 0x1p63L)
+    return false;
+
+  *real_seconds = (int64_t)whole_seconds;
+  *real_nanoseconds = nsec;
+  return true;
+}
+
+int cnd_timedwait(cnd_t *restrict cond, mtx_t *restrict mutex,
+                  const struct timespec *restrict time_point)
+{
+  struct timespec deadline;
+  int64_t seconds;
+  long nanoseconds;
+  int result;
+
+  ftpl_init();
+  if (!CHECK_MISSING_REAL(cnd_timedwait))
+    return thrd_error;
+  if (dont_fake || time_point == NULL ||
+      time_point->tv_nsec < 0 || time_point->tv_nsec >= SEC_TO_nSEC)
+  {
+    DONT_FAKE_TIME(result = (*real_cnd_timedwait)(cond, mutex, time_point));
+    return result;
+  }
+
+  if (!cnd_realtime_deadline(time_point->tv_sec, time_point->tv_nsec,
+                             &seconds, &nanoseconds) ||
+      seconds < FT_TIME_MIN(deadline.tv_sec) || seconds > FT_TIME_MAX(deadline.tv_sec))
+    return thrd_error;
+
+  deadline.tv_sec = seconds;
+  deadline.tv_nsec = nanoseconds;
+  DONT_FAKE_TIME(result = (*real_cnd_timedwait)(cond, mutex, &deadline));
+  return result;
+}
+
+#ifdef FT_GLIBC_TIME64_COMPAT
+int __cnd_timedwait64(cnd_t *cond, mtx_t *mutex, const struct ft_glibc_timespec64 *time_point)
+{
+  struct ft_glibc_timespec64 deadline = {0};
+  long nanoseconds;
+  int result;
+
+  ftpl_init();
+  if (!CHECK_MISSING_REAL(cnd_timedwait64))
+    return thrd_error;
+  if (dont_fake || time_point == NULL ||
+      time_point->tv_nsec < 0 || time_point->tv_nsec >= SEC_TO_nSEC)
+  {
+    DONT_FAKE_TIME(result = (*real_cnd_timedwait64)(cond, mutex, time_point));
+    return result;
+  }
+
+  if (!cnd_realtime_deadline(time_point->tv_sec, time_point->tv_nsec,
+                             &deadline.tv_sec, &nanoseconds))
+    return thrd_error;
+
+  deadline.tv_nsec = nanoseconds;
+  DONT_FAKE_TIME(result = (*real_cnd_timedwait64)(cond, mutex, &deadline));
+  return result;
+}
+#endif
+#endif /* FAKE_C11_THREADS */
 
 #endif
 
