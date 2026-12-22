@@ -193,6 +193,7 @@ jobs:
       env:
         DOCKER_PLATFORM: linux/amd64
         FAKETIME_TEST_PHASE_TIMEOUT: 120
+        FAKETIME_PACKAGE_PHASE_TIMEOUT: 300
       run: |
         set -o pipefail
         test/docker_baseline.sh fedora:latest 2>&1 | tee fedora-baseline.log
