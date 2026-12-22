@@ -100,7 +100,9 @@ jobs:
       run: |
         ASAN_LIB=$(gcc -print-file-name=libasan.so.8)
         set -o pipefail
-        FAKETIME_SANITIZER_LIB="$ASAN_LIB:../src/libfaketime.so.1" make test 2>&1 | tee make-test.log
+        FAKETIME_SANITIZER_LIB="$ASAN_LIB:../src/libfaketime.so.1" \
+        FAKETIME_TESTLIB="$ASAN_LIB:../src/libfaketime.so.1" \
+        make test 2>&1 | tee make-test.log
     - name: Upload sanitizer test log
       if: ${{ always() }}
       uses: actions/upload-artifact@v4

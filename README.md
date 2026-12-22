@@ -148,6 +148,69 @@ Each configuration file contains a single setting in the same format as
 system-wide file is used only if neither the specified timestamp file nor
 `$HOME/.faketimerc` exists.
 
+### TCP time control
+
+Set `FAKETIME_SERVER_PORT` to a decimal port from 1 through 65535 before
+starting the preloaded process to enable its IPv4 TCP listener. It binds to
+`127.0.0.1` by default; only `FAKETIME_REMOTE_ENABLED=1` changes the bind
+address to `0.0.0.0`. Missing or invalid ports disable the listener. If the
+listener cannot start, including when the port is already in use, an error is
+reported and the process continues with its existing time configuration.
+
+Start the application without `FAKETIME` set if it should accept network
+updates. For example, on Linux:
+
+```sh
+env -u FAKETIME LD_PRELOAD=/path/to/libfaketime.so.1 \
+  FAKETIME_SERVER_PORT=12345 /path/to/your-long-running-program
+```
+
+From another terminal, send a NUL-terminated time specification (not a
+newline-terminated line):
+
+```sh
+python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", 12345)); s.sendall(b"2020-01-01 00:00:00\0"); s.close()'
+```
+
+Each frame contains at most 255 bytes before the NUL. Time specifications use
+the libfaketime format, for example an absolute date, an `@` start-at date, or
+a relative offset. Invalid, empty, and oversized frames are ignored. Repeating
+the current specification has no effect, so it does not restart a running
+clock. An active `%` specification continues following the file on cache
+refresh. A valid specification after `STOP_FAKING` resumes faking, including
+when it repeats the previous specification.
+
+`STOP_FAKING` is a special frame that makes intercepted clock calls return
+their real sampled clock values until another valid time specification arrives.
+Existing rate (`x`) and per-call increment (`i`) settings are retained for
+resumption; omitting a modifier from a later specification does not clear it.
+This does not guarantee independent behavior for waits or other APIs.
+
+The source precedence is: `FAKETIME` present at initialization, then an
+accepted network command, then the existing timestamp files. Before the first
+valid network command, file configuration remains in effect; after one is
+accepted, subsequent file changes do not override it. Network commands,
+including `STOP_FAKING`, do not override an initialized `FAKETIME`.
+
+The listener retains up to 64 complete frames and handles up to 16 clients;
+connections accepted when all client slots are occupied are closed. When the
+queue is full, socket reads pause and TCP backpressure applies. Frames are
+consumed in completion order on intercepted clock calls, not immediately on
+receipt; across clients this need not match send order. There is no
+acknowledgement. A disconnect discards an unfinished frame, but the last
+applied setting remains in effect.
+
+After a fork without exec, the child has a copy of the current time state but
+no listener, and its inherited pending frames are discarded. An exec that
+inherits the port setting can start another listener and conflict with the
+original process; a binding failure does not abort it.
+
+The listener has **no authentication or TLS** and supports IPv4 only. Even on
+loopback, any local client able to connect can control the process's time;
+exposing it on all interfaces allows reachable remote clients to do so. Use
+only in trusted environments. The TCP implementation is also included in the
+macOS build, but this feature has not been tested on macOS.
+
 ### Absolute dates
 
 Use `YYYY-MM-DD hh:mm:ss` for a fixed time, for example

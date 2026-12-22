@@ -92,7 +92,7 @@ For anything more than small bugfixes, please update the user documentation
 and credits appropriately:
 
 - The NEWS file should mention the change and your credits.
-- The README and README.OSX files should be updated whenever functionality
+- The README.md and README.OSX files should be updated whenever functionality
   is added or modified.
 - The manpage man/faketime.1 should be updated when the wrapper application
   is modified.

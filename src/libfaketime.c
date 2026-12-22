@@ -59,6 +59,7 @@
 #include <ftw.h>
 #include <netinet/in.h>
 #include <limits.h>
+#include <signal.h>
 #ifdef INTERCEPT_SYSCALL
 #ifdef __linux__
 #include <stdarg.h>
@@ -93,7 +94,6 @@
 #define _SYS_TIME_H 1
 #endif
 #endif
-#include <signal.h>
 #endif
 
 #ifdef __ANDROID__
@@ -867,10 +867,10 @@ static char user_faked_time_saved[BUFFERLEN] = {0};
 /* Fractional user offset provided through FAKETIME env. var. */
 static struct timespec user_offset = {0, -1};
 /* Speed up or slow down clock */
-static double user_rate = 1.0;
-static bool user_rate_set = false;
+static _Atomic double user_rate = 1.0;
+static _Atomic bool user_rate_set = false;
 static struct timespec user_per_tick_inc = {0, -1};
-static bool user_per_tick_inc_set = false;
+static _Atomic bool user_per_tick_inc_set = false;
 
 #ifdef FAKE_SLEEP
 static int scale_timeout_milliseconds(int timeout)
@@ -891,6 +891,19 @@ enum ft_mode_t {FT_FREEZE, FT_START_AT, FT_NOOP} ft_mode = FT_FREEZE;
 
 /* Time to fake is not provided through FAKETIME env. var. */
 static bool parse_config_file = true;
+
+/* Remote control serializes clock calculations when enabled. */
+static pthread_mutex_t ft_remote_clock_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool ft_remote_enabled = false;
+static bool ft_remote_active = false;
+static bool ft_remote_stopped = false;
+static bool ft_remote_saved_rate_set = false;
+static bool ft_remote_saved_tick_set = false;
+static __thread bool ft_remote_in_clock = false;
+static __thread bool ft_remote_in_stat = false;
+static char ft_remote_last_command[BUFFERLEN];
+
+#include "ft_remote.h"
 
 static void ft_cleanup (void) __attribute__ ((destructor));
 static void ftpl_init (void) __attribute__ ((constructor));
@@ -1487,6 +1500,7 @@ retry_shared_objects:
 
 static void ft_cleanup (void)
 {
+  ft_remote_cleanup();
   /* detach from shared memory */
   if (ft_shared != NULL)
   {
@@ -1825,6 +1839,11 @@ static bool user_per_tick_inc_set_backup = false;
 
 static void lock_for_stat(void)
 {
+  if (ft_remote_enabled)
+  {
+    ft_remote_in_stat = true;
+    return;
+  }
   if (shared_sem_initialized)
   {
     if (ft_sem_lock(&shared_sem) == -1)
@@ -1848,6 +1867,11 @@ static void lock_for_stat(void)
 
 static void unlock_for_stat(void)
 {
+  if (ft_remote_enabled)
+  {
+    ft_remote_in_stat = false;
+    return;
+  }
   user_per_tick_inc_set = user_per_tick_inc_set_backup;
 
   if (shared_sem_initialized)
@@ -3806,17 +3830,142 @@ int timespec_get(struct timespec *ts, int base)
  *      =======================================================================
  */
 
-static void parse_ft_string(const char *user_faked_time)
+static void parse_ft_xreset(struct timespec *parsed_time)
+{
+  if (xreset_enabled && ftpl_timecache.real.tv_nsec >= 0)
+  {
+    *parsed_time = ftpl_faketimecache.real;
+    ftpl_starttime.real = ftpl_timecache.real;
+    ftpl_starttime.mon = ftpl_timecache.mon;
+    ftpl_starttime.mon_raw = ftpl_timecache.mon_raw;
+#ifdef CLOCK_BOOTTIME
+    ftpl_starttime.boot = ftpl_timecache.boot;
+#endif
+  }
+}
+
+/* Validate the entire network suffix rather than searching the whole input
+ * for a modifier, which may occur in a custom date format or in junk. */
+static bool network_time_suffix(const char *suffix, const char **modifier)
+{
+  double value;
+  struct timespec increment;
+
+  while (isspace((unsigned char)*suffix)) suffix++;
+  *modifier = NULL;
+  if (*suffix == '\0') return true;
+  if (*suffix != 'x' && *suffix != 'i') return false;
+  *modifier = suffix;
+  if (!parse_finite_double(suffix + 1, &value)) return false;
+  if (*suffix == 'x') return value > 0;
+  return double_to_timespec(value, &increment);
+}
+
+static bool network_date_suffix(const char *suffix, struct timespec *parsed_time,
+                                const char **modifier)
+{
+  if (*suffix == '.')
+  {
+    long place = SEC_TO_nSEC / 10;
+    suffix++;
+    if (*suffix < '0' || *suffix > '9') return false;
+    while (*suffix >= '0' && *suffix <= '9')
+    {
+      parsed_time->tv_nsec += (*suffix++ - '0') * place;
+      place /= 10;
+    }
+  }
+  return network_time_suffix(suffix, modifier);
+}
+
+static bool network_mktime(struct tm *parsed_tm, time_t *result)
+{
+  struct tm original = *parsed_tm;
+  int saved_errno = errno;
+  bool valid;
+
+  errno = 0;
+  *result = mktime(parsed_tm);
+  valid = !(*result == (time_t)-1 && errno == EOVERFLOW);
+  errno = saved_errno;
+  /* Do not accept calendar dates or clock times that mktime normalizes.  A
+   * zero day is retained for custom formats that intentionally omit it. */
+  return valid && original.tm_hour == parsed_tm->tm_hour &&
+    original.tm_min == parsed_tm->tm_min && original.tm_sec == parsed_tm->tm_sec &&
+    (original.tm_mday == 0 ||
+    (original.tm_year == parsed_tm->tm_year &&
+     original.tm_mon == parsed_tm->tm_mon &&
+     original.tm_mday == parsed_tm->tm_mday));
+}
+
+static bool network_timespec_add(const struct timespec *a,
+                                 const struct timespec *b,
+                                 struct timespec *result)
+{
+  time_t seconds;
+  long nanoseconds = a->tv_nsec + b->tv_nsec;
+  int carry = 0;
+
+  if (nanoseconds >= SEC_TO_nSEC)
+  {
+    nanoseconds -= SEC_TO_nSEC;
+    carry = 1;
+  }
+  else if (nanoseconds < 0)
+  {
+    nanoseconds += SEC_TO_nSEC;
+    carry = -1;
+  }
+  if (__builtin_add_overflow(a->tv_sec, b->tv_sec, &seconds))
+  {
+    time_t adjusted;
+    /* A nanosecond borrow/carry can bring an intermediate sum back into
+     * range, so incorporate it before retrying the seconds addition. */
+    if (carry == 0 || __builtin_add_overflow(b->tv_sec, carry, &adjusted) ||
+        __builtin_add_overflow(a->tv_sec, adjusted, &seconds)) return false;
+  }
+  else if (__builtin_add_overflow(seconds, carry, &seconds)) return false;
+  result->tv_sec = seconds;
+  result->tv_nsec = nanoseconds;
+  return true;
+}
+
+/* In safe mode all input-dependent failures occur before any state is
+ * committed. Validation also avoids resetting clocks or shared memory. */
+static bool parse_ft_string_internal(const char *user_faked_time, bool safe,
+                                     bool apply)
 {
   struct tm user_faked_time_tm = { 0 };
   const char * tmp_time_fmt;
   char * nstime_str;
+  struct timespec staged_time = user_faked_time_timespec;
+  struct timespec staged_offset = user_offset;
+  struct timespec staged_tick_inc = user_per_tick_inc;
+  double staged_rate = user_rate;
+  bool staged_time_set = user_faked_time_set;
+  bool staged_rate_set = user_rate_set;
+  bool staged_tick_inc_set = user_per_tick_inc_set;
+  enum ft_mode_t staged_mode = ft_mode;
+  struct timespec *parsed_time = safe ? &staged_time : &user_faked_time_timespec;
+  struct timespec *parsed_offset = safe ? &staged_offset : &user_offset;
+  struct timespec *parsed_tick_inc = safe ? &staged_tick_inc : &user_per_tick_inc;
+  double *parsed_rate = &staged_rate;
+  bool *parsed_time_set = safe ? &staged_time_set : &user_faked_time_set;
+  bool *parsed_rate_set = &staged_rate_set;
+  bool *parsed_tick_inc_set = &staged_tick_inc_set;
+  enum ft_mode_t *parsed_mode = safe ? &staged_mode : &ft_mode;
+  bool reset_pending = false;
+  bool xreset_pending = false;
+  const char *network_modifier = NULL;
 
-  if (!strncmp(user_faked_time, user_faked_time_saved, BUFFERLEN))
+  if (safe && (user_faked_time == NULL || user_faked_time[0] == '\0'))
+    return false;
+
+  if (!safe && !strncmp(user_faked_time, user_faked_time_saved, BUFFERLEN))
   {
       /* No change but eventually when using FAKETIME_FOLLOW_FILE */
       if (user_faked_time[0] != '%')
-        return;
+        return true;
   }
 
   /* check whether the user gave us an absolute time to fake */
@@ -3824,29 +3973,42 @@ static void parse_ft_string(const char *user_faked_time)
   {
 
     default:  /* Try and interpret this as a specified time */
-      if (ft_mode != FT_NOOP) ft_mode = FT_FREEZE;
+      if (*parsed_mode != FT_NOOP) *parsed_mode = FT_FREEZE;
       user_faked_time_tm.tm_isdst = -1;
       nstime_str = strptime(user_faked_time, user_faked_time_fmt, &user_faked_time_tm);
 
       if (NULL != nstime_str)
       {
-        user_faked_time_timespec.tv_sec = mktime(&user_faked_time_tm);
-        user_faked_time_timespec.tv_nsec = 0;
+        if (safe && nstime_str == user_faked_time) return false;
+        if (safe)
+        {
+          if (!network_mktime(&user_faked_time_tm, &parsed_time->tv_sec)) return false;
+        }
+        else parsed_time->tv_sec = mktime(&user_faked_time_tm);
+        parsed_time->tv_nsec = 0;
 
-        if (nstime_str[0] == '.')
+        if (safe)
+        {
+          if (!network_date_suffix(nstime_str, parsed_time, &network_modifier)) return false;
+        }
+        else if (nstime_str[0] == '.')
         {
           double nstime;
+          if (safe && nstime_str == user_faked_time)
+            return false;
           if (!parse_finite_double_prefix(--nstime_str, &nstime, NULL))
           {
+            if (safe) return false;
             fprintf(stderr, "libfaketime: invalid fractional timestamp: %s\n", user_faked_time);
             exit(EXIT_FAILURE);
           }
-          user_faked_time_timespec.tv_nsec = (nstime - floor(nstime)) * SEC_TO_nSEC;
+          parsed_time->tv_nsec = (nstime - floor(nstime)) * SEC_TO_nSEC;
         }
-        user_faked_time_set = true;
+        *parsed_time_set = true;
       }
       else
       {
+        if (safe) return false;
         fprintf(stderr, "libfaketime: In parse_ft_string(), failed to parse FAKETIME timestamp.\n"
                 "Please check specification %s with format %s\n", user_faked_time, user_faked_time_fmt);
         exit(EXIT_FAILURE);
@@ -3856,12 +4018,13 @@ static void parse_ft_string(const char *user_faked_time)
 
     case '+':
     case '-': /* User-specified offset */
-      if (ft_mode != FT_NOOP) ft_mode = FT_START_AT;
+      if (*parsed_mode != FT_NOOP) *parsed_mode = FT_START_AT;
       /* fractional time offsets contributed by Karl Chen in v0.8 */
       double frac_offset;
       char *offset_end;
       if (!parse_finite_double_prefix(user_faked_time, &frac_offset, &offset_end))
       {
+        if (safe) return false;
         fprintf(stderr, "libfaketime: invalid time offset: %s\n", user_faked_time);
         exit(EXIT_FAILURE);
       }
@@ -3878,9 +4041,11 @@ static void parse_ft_string(const char *user_faked_time)
       }
       if (*offset_end != '\0' && *offset_end != 'x' && *offset_end != 'i')
       {
+        if (safe) return false;
         fprintf(stderr, "libfaketime: invalid time offset: %s\n", user_faked_time);
         exit(EXIT_FAILURE);
       }
+      if (safe && !network_time_suffix(offset_end, &network_modifier)) return false;
 
       /* offset is in seconds by default, but the string may contain
        * multipliers...
@@ -3890,58 +4055,82 @@ static void parse_ft_string(const char *user_faked_time)
           (offset_unit == 'd' && !scale_finite_double(&frac_offset, 60.0 * 60.0 * 24.0)) ||
           (offset_unit == 'y' && !scale_finite_double(&frac_offset, 60.0 * 60.0 * 24.0 * 365.0)))
       {
+        if (safe) return false;
         fprintf(stderr, "libfaketime: time offset is out of range: %s\n", user_faked_time);
         exit(EXIT_FAILURE);
       }
 
-      if (!double_to_timespec(frac_offset, &user_offset))
+      if (!double_to_timespec(frac_offset, parsed_offset))
       {
+        if (safe) return false;
         fprintf(stderr, "libfaketime: time offset is out of range: %s\n", user_faked_time);
         exit(EXIT_FAILURE);
       }
-      timespecadd(&ftpl_starttime.real, &user_offset, &user_faked_time_timespec);
+      if (safe)
+      {
+        if (!network_timespec_add(&ftpl_starttime.real, parsed_offset, parsed_time)) return false;
+      }
+      else timespecadd(&ftpl_starttime.real, parsed_offset, parsed_time);
       goto parse_modifiers;
       break;
 
       /* Contributed by David North, TDI in version 0.7 */
     case '@': /* Specific time, but clock along relative to that starttime */
-      if (ft_mode != FT_NOOP) ft_mode = FT_START_AT;
+      if (*parsed_mode != FT_NOOP) *parsed_mode = FT_START_AT;
       user_faked_time_tm.tm_isdst = -1;
       nstime_str = strptime(&user_faked_time[1], user_faked_time_fmt, &user_faked_time_tm);
       if (NULL != nstime_str)
       {
-        user_faked_time_timespec.tv_sec = mktime(&user_faked_time_tm);
-        user_faked_time_timespec.tv_nsec = 0;
+        if (safe && nstime_str == &user_faked_time[1]) return false;
+        if (safe)
+        {
+          if (!network_mktime(&user_faked_time_tm, &parsed_time->tv_sec)) return false;
+        }
+        else parsed_time->tv_sec = mktime(&user_faked_time_tm);
+        parsed_time->tv_nsec = 0;
 
-        if (nstime_str[0] == '.')
+        if (safe)
+        {
+          if (!network_date_suffix(nstime_str, parsed_time, &network_modifier)) return false;
+        }
+        else if (nstime_str[0] == '.')
         {
           double nstime;
+          if (safe && nstime_str == &user_faked_time[1])
+            return false;
           if (!parse_finite_double_prefix(--nstime_str, &nstime, NULL))
           {
+            if (safe) return false;
             fprintf(stderr, "libfaketime: invalid fractional timestamp: %s\n", user_faked_time);
             exit(EXIT_FAILURE);
           }
-          user_faked_time_timespec.tv_nsec = (nstime - floor(nstime)) * SEC_TO_nSEC;
+          parsed_time->tv_nsec = (nstime - floor(nstime)) * SEC_TO_nSEC;
         }
       }
       else
       {
+        if (safe) return false;
         fprintf(stderr, "libfaketime: In parse_ft_string(), failed to parse FAKETIME timestamp.\n");
         exit(EXIT_FAILURE);
       }
 
       /* Reset starttime */
       if (NULL == getenv("FAKETIME_DONT_RESET"))
-        reset_time();
+      {
+        if (safe) reset_pending = true;
+        else reset_time();
+      }
       goto parse_modifiers;
       break;
 
     case '%': /* follow file timestamp as suggested by Hitoshi Harada (umitanuki) */
-      ft_mode = FT_START_AT;
+      if (safe && !network_time_suffix(user_faked_time + 1, &network_modifier)) return false;
+      *parsed_mode = FT_START_AT;
       struct stat master_file_stats;
       int ret;
       if (NULL == getenv("FAKETIME_FOLLOW_FILE"))
       {
+        if (safe) return false;
         fprintf(stderr, "libfaketime: %% operator in FAKETIME setting requires environment variable FAKETIME_FOLLOW_FILE set.\n");
         exit(1);
       }
@@ -3950,36 +4139,40 @@ static void parse_ft_string(const char *user_faked_time)
         DONT_FAKE_TIME(ret = ft_real_stat(getenv("FAKETIME_FOLLOW_FILE"), &master_file_stats));
         if (ret == -1)
         {
+          if (safe) return false;
           fprintf(stderr, "libfaketime: Cannot get timestamp of file %s as requested by %% operator.\n", getenv("FAKETIME_FOLLOW_FILE"));
           exit(1);
         }
         else
         {
-          user_faked_time_timespec.tv_sec = master_file_stats.st_mtime;
+          parsed_time->tv_sec = master_file_stats.st_mtime;
           if (NULL == getenv("FAKETIME_FOLLOW_ABSOLUTE"))
           {
             /* Normal FAKETIME_FOLLOW_FILE behavior; fake time coasts between mtime updates */
-            user_faked_time_timespec.tv_nsec = 0;
+            parsed_time->tv_nsec = 0;
           }
           else
           {
             /* Set fake time to nanosecond-precision mtime */
-            user_faked_time_timespec.tv_nsec = stat_mtime_nsec(&master_file_stats);
+            parsed_time->tv_nsec = stat_mtime_nsec(&master_file_stats);
 
             /* Freeze fake time (mtime is absolute truth in this mode) */
-            if (ft_mode != FT_NOOP)
+            if (*parsed_mode != FT_NOOP)
             {
-              ft_mode = FT_FREEZE;
+              *parsed_mode = FT_FREEZE;
             }
 
             /* Bypass parse_modifiers since we have absolute time */
-            user_faked_time_set = true;
+            *parsed_time_set = true;
           }
         }
       }
       if (NULL == getenv("FAKETIME_DONT_RESET"))
-        reset_time();
-      if (!user_faked_time_set)
+      {
+        if (safe) reset_pending = true;
+        else reset_time();
+      }
+      if (!*parsed_time_set)
       {
         goto parse_modifiers;
       }
@@ -3987,57 +4180,83 @@ static void parse_ft_string(const char *user_faked_time)
 
     case 'i':
     case 'x': /* Only modifiers are passed, don't fall back to strptime */
+      if (safe && !network_time_suffix(user_faked_time, &network_modifier)) return false;
 parse_modifiers:
       /* Speed-up / slow-down contributed by Karl Chen in v0.8 */
-      if (strchr(user_faked_time, 'x') != NULL)
+      tmp_time_fmt = safe ? network_modifier : strchr(user_faked_time, 'x');
+      if (tmp_time_fmt != NULL && *tmp_time_fmt == 'x')
       {
-        if (!parse_finite_double(strchr(user_faked_time, 'x') + 1, &user_rate) || user_rate <= 0)
+        if (!parse_finite_double(tmp_time_fmt + 1, parsed_rate) || *parsed_rate <= 0)
         {
+          if (safe) return false;
           fprintf(stderr, "libfaketime: invalid clock rate in FAKETIME: %s\n", user_faked_time);
           exit(EXIT_FAILURE);
         }
-        user_rate_set = true;
-        if (xreset_enabled) {
-          if (ftpl_timecache.real.tv_nsec >= 0) {
-            user_faked_time_timespec.tv_sec  = ftpl_faketimecache.real.tv_sec;
-            user_faked_time_timespec.tv_nsec = ftpl_faketimecache.real.tv_nsec;
-            ftpl_starttime.real.tv_sec       = ftpl_timecache.real.tv_sec;
-            ftpl_starttime.real.tv_nsec      = ftpl_timecache.real.tv_nsec;
-            ftpl_starttime.mon.tv_sec        = ftpl_timecache.mon.tv_sec;
-            ftpl_starttime.mon.tv_nsec       = ftpl_timecache.mon.tv_nsec;
-            ftpl_starttime.mon_raw.tv_sec    = ftpl_timecache.mon_raw.tv_sec;
-            ftpl_starttime.mon_raw.tv_nsec   = ftpl_timecache.mon_raw.tv_nsec;
-#ifdef CLOCK_BOOTTIME
-            ftpl_starttime.boot.tv_sec       = ftpl_timecache.boot.tv_sec;
-            ftpl_starttime.boot.tv_nsec      = ftpl_timecache.boot.tv_nsec;
-#endif
-          }
-        }
+        *parsed_rate_set = true;
+        if (safe) xreset_pending = true;
+        else parse_ft_xreset(parsed_time);
       }
-      else if (NULL != (tmp_time_fmt = strchr(user_faked_time, 'i')))
+      else if (NULL != (tmp_time_fmt = safe ? network_modifier : strchr(user_faked_time, 'i')))
       {
         double tick_inc;
         if (!parse_finite_double(tmp_time_fmt + 1, &tick_inc))
         {
+          if (safe) return false;
           fprintf(stderr, "libfaketime: invalid tick increment in FAKETIME: %s\n", user_faked_time);
           exit(EXIT_FAILURE);
         }
         /* increment time with every time() call */
-        if (!double_to_timespec(tick_inc, &user_per_tick_inc))
+        if (!double_to_timespec(tick_inc, parsed_tick_inc))
         {
+          if (safe) return false;
           fprintf(stderr, "libfaketime: tick increment is out of range: %s\n", user_faked_time);
           exit(EXIT_FAILURE);
         }
-        user_per_tick_inc_set = true;
+        *parsed_tick_inc_set = true;
       }
       break;
   } // end of switch
 
+  if (safe)
+  {
+    if (!apply) return true;
+    if (user_faked_time[0] != '%' &&
+        !strncmp(user_faked_time, user_faked_time_saved, BUFFERLEN))
+      return true;
+    user_faked_time_timespec = staged_time;
+    user_offset = staged_offset;
+    user_per_tick_inc = staged_tick_inc;
+    user_faked_time_set = staged_time_set;
+    ft_mode = staged_mode;
+    if (reset_pending) reset_time();
+    if (xreset_pending) parse_ft_xreset(&user_faked_time_timespec);
+  }
+
+  user_rate = staged_rate;
+  user_rate_set = staged_rate_set;
+  user_per_tick_inc_set = staged_tick_inc_set;
   strncpy(user_faked_time_saved, user_faked_time, BUFFERLEN-1);
   user_faked_time_saved[BUFFERLEN-1] = 0;
 #ifdef DEBUG
   fprintf(stderr, "new FAKETIME: %s\n", user_faked_time_saved);
 #endif
+  return true;
+}
+
+static void parse_ft_string(const char *user_faked_time)
+{
+  (void)parse_ft_string_internal(user_faked_time, false, true);
+}
+
+/* Callers must serialize application with other parser/clock state accesses. */
+static bool __attribute__((unused)) validate_network_time_string(const char *input)
+{
+  return parse_ft_string_internal(input, true, false);
+}
+
+static bool __attribute__((unused)) parse_network_ft_string(const char *input)
+{
+  return parse_ft_string_internal(input, true, true);
 }
 
 
@@ -4591,6 +4810,13 @@ static void ftpl_really_init(void)
     read_config_file();
   }
 
+  if (getenv("FAKETIME_SERVER_PORT") != NULL)
+  {
+    if (ft_remote_init())
+      ft_remote_enabled = true;
+    else
+      perror("libfaketime: cannot start remote time server");
+  }
   dont_fake_thread = dont_fake_final;
 }
 
@@ -4815,7 +5041,76 @@ static int read_config_file(void)
   return 0;
 }
 
+static int fake_clock_gettime_impl(clockid_t clk_id, struct timespec *tp);
+
 int fake_clock_gettime(clockid_t clk_id, struct timespec *tp)
+{
+  char command[BUFFERLEN];
+  int result;
+  size_t handled;
+  int old_cancel_state;
+  sigset_t all_signals, old_signals;
+
+  if (tp == NULL) return -1;
+  if (!ft_remote_enabled || dont_fake || ft_remote_in_clock)
+    return fake_clock_gettime_impl(clk_id, tp);
+
+  sigfillset(&all_signals);
+  pthread_sigmask(SIG_SETMASK, &all_signals, &old_signals);
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+  ft_remote_in_clock = true;
+  pthread_mutex_lock(&ft_remote_clock_mutex);
+    for (handled = 0; handled < FT_REMOTE_QUEUE_SIZE &&
+      ft_remote_get(command, sizeof(command), NULL); handled++)
+  {
+    bool valid = false;
+    if (!parse_config_file) continue;
+    if (!strcmp(command, "STOP_FAKING"))
+    {
+      if (!ft_remote_stopped)
+      {
+        ft_remote_saved_rate_set = user_rate_set;
+        ft_remote_saved_tick_set = user_per_tick_inc_set;
+        user_rate_set = false;
+        user_per_tick_inc_set = false;
+      }
+      ft_remote_active = true;
+      ft_remote_stopped = true;
+      continue;
+    }
+    DONT_FAKE_TIME(valid = validate_network_time_string(command));
+    if (!valid) continue;
+    if (ft_remote_active && !ft_remote_stopped &&
+      !strcmp(command, ft_remote_last_command)) continue;
+    if (ft_remote_stopped)
+    {
+      user_rate_set = ft_remote_saved_rate_set;
+      user_per_tick_inc_set = ft_remote_saved_tick_set;
+      user_faked_time_saved[0] = '\0';
+    }
+    DONT_FAKE_TIME(valid = parse_network_ft_string(command));
+    if (valid)
+    {
+      ft_remote_stopped = false;
+      ft_remote_active = true;
+      memcpy(ft_remote_last_command, command, strlen(command) + 1);
+    }
+    else if (ft_remote_stopped)
+    {
+      user_rate_set = false;
+      user_per_tick_inc_set = false;
+    }
+  }
+  result = ft_remote_stopped && parse_config_file ? 0 :
+           fake_clock_gettime_impl(clk_id, tp);
+  pthread_mutex_unlock(&ft_remote_clock_mutex);
+  ft_remote_in_clock = false;
+  pthread_setcancelstate(old_cancel_state, NULL);
+  pthread_sigmask(SIG_SETMASK, &old_signals, NULL);
+  return result;
+}
+
+static int fake_clock_gettime_impl(clockid_t clk_id, struct timespec *tp)
 {
   /* variables used for caching, introduced in version 0.6 */
   static time_t last_data_fetch = 0;  /* not fetched previously at first call */
@@ -4957,7 +5252,15 @@ int fake_clock_gettime(clockid_t clk_id, struct timespec *tp)
     force_cache_expiration = 0;
   }
 
-  if (cache_expired == 1)
+  if (cache_expired == 1 && ft_remote_enabled && ft_remote_active &&
+      !ft_remote_stopped && parse_config_file && ft_remote_last_command[0] == '%')
+  {
+    bool valid;
+    DONT_FAKE_TIME(valid = parse_network_ft_string(ft_remote_last_command));
+    (void)valid;
+    last_data_fetch = current_ts.tv_sec;
+  }
+  else if (cache_expired == 1 && !(ft_remote_enabled && ft_remote_active && parse_config_file))
   {
     char user_faked_time[BUFFERLEN];
     /* initialize with default or env. variable */
@@ -5011,7 +5314,7 @@ int fake_clock_gettime(clockid_t clk_id, struct timespec *tp)
       break;
 
     case FT_START_AT: /* User-specified offset */
-      if (user_per_tick_inc_set)
+      if (user_per_tick_inc_set && !ft_remote_in_stat)
       {
         /* increment time with every time() call */
         next_time(tp, &user_per_tick_inc);
