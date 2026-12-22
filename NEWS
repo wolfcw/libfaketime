@@ -5,6 +5,8 @@ Since 0.9.14:
     - Added an optional IPv4 TCP listener for runtime time specifications and
       STOP_FAKING, with bounded clients and queued frames; see README.md for
       protocol, precedence, security, and platform limitations.
+    - Fixed C11 cnd_timedwait deadlines on Linux when the program uses
+      libfaketime's TIME_UTC clock, including glibc's 32-bit time64 ABI (#581).
 
 List of changes for v0.9.14 (November 2026)
 ============================================
