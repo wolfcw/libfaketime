@@ -650,6 +650,51 @@ This runs `make` and applies fake time to every command it launches except
 you cannot set them both at the same time. faketime will terminate with
 an error message if both environment variables are set.
 
+### Real time for selected libraries
+
+Some libraries need the real time even while the rest of the program runs
+with a fake time. The most common case is TLS: OpenSSL and GnuTLS check a
+server certificate's validity dates against the current time, so a fake date
+before a certificate's start date fails the handshake with "certificate is
+not yet valid", and a fake date after its end date fails with "certificate
+has expired".
+
+`FAKETIME_EXCLUDE_LIBS` takes a comma-separated list of shared library names.
+When a call that reads the current time comes directly from one of these
+libraries, it returns the real time. Calls from everywhere else keep the
+fake time.
+
+Example:
+
+```sh
+FAKETIME_EXCLUDE_LIBS=libssl.so,libcrypto.so faketime '2008-12-24 08:15:42' curl https://example.com/
+```
+
+A name matches a library's file name exactly, or as a prefix followed by a
+dot, so `libcrypto.so` matches `libcrypto.so.3`, and `libcrypto` also matches
+`libcrypto.3.dylib` on macOS. Directory names are ignored.
+
+This applies to `time()`, `gettimeofday()`, `clock_gettime()`, `ftime()`, and
+`timespec_get()`. Sleeps, timers, timed waits, and file timestamps are not
+affected. Calls from an excluded library bypass every other setting, so they
+are not counted by `FAKETIME_START_AFTER_NUMCALLS` and similar limits.
+
+libfaketime identifies the library from the address the call returns to, so
+the library must call the C library itself:
+
+- A statically linked library cannot be excluded. Check with
+  `ldd your-program` that, for example, `libcrypto.so.3` is listed. Rust
+  programs built with the `vendored` feature of the `openssl` crate link
+  OpenSSL statically.
+- Libraries that read the time through another library are seen as that
+  other library. NSS reads the time through NSPR (`libnspr4.so`), and rustls
+  through the Rust standard library compiled into the program, so neither
+  can be excluded on its own.
+- On macOS, this works for OpenSSL installed as a `.dylib`. It does not
+  work for Apple's own TLS frameworks.
+
+Set `FAKETIME_DEBUG=1` to print each call site that receives the real time.
+
 ### Spawning an external process
 
 From version 0.9 on, libfaketime can execute a shell command once after a) an

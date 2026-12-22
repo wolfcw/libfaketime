@@ -10,7 +10,8 @@ OBJ = ${SRC:.c=.o}
 TEST_SNIPPETS = $(notdir $(basename $(wildcard snippets/*.c)))
 EXPECTATIONS = $(notdir $(basename $(wildcard snippets/*.variable)))
 
-ALL_TESTS = timetest test shm_layout_test abi_info_test set_mtime time_ops_test clock_consistency_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test timerfd_contract_test asan_preload_test fd_leak_test fd_liveness_test fd_closure_test privilege_drop_test emfile_clock_test timezone_contract_test stat_entry_points_test command_filter_thread_test rate_transition_test network_contract_test
+ALL_TESTS = timetest test shm_layout_test abi_info_test set_mtime time_ops_test clock_consistency_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test timerfd_contract_test asan_preload_test fd_leak_test fd_liveness_test fd_closure_test privilege_drop_test emfile_clock_test timezone_contract_test stat_entry_points_test command_filter_thread_test rate_transition_test \
+  network_contract_test exclude_libs_test exclude_libs_probe.so
 
 TIME64_CFLAGS = -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64
 IS_GLIBC := $(shell $(CC) -dM -E -include features.h - < /dev/null 2>/dev/null | grep -q __GLIBC__ && echo 1 || echo 0)
@@ -48,6 +49,13 @@ endif
 ifneq ($(filter -DFAKE_FILE_TIMESTAMPS -DFAKE_UTIME,${CFLAGS}),)
 ALL_TESTS += file_timestamp_test
 FILE_TIMESTAMP_TEST_DEP = file_timestamp_test
+endif
+
+OPENSSL_CFLAGS := $(shell pkg-config --cflags openssl 2>/dev/null)
+OPENSSL_LIBS := $(shell pkg-config --libs openssl 2>/dev/null)
+ifneq ($(OPENSSL_LIBS),)
+ALL_TESTS += openssl_verify_test
+OPENSSL_TEST_DEP = openssl_verify_test
 endif
 
 all: $(ALL_TESTS) init_reentry.so
@@ -133,6 +141,15 @@ clockmalloc_probe.so: clockmalloc_probe.c
 clockmalloc_test: clockmalloc_test.c
 	${CC} -o $@ ${CFLAGS} $< ${LDFLAGS} -ldl
 
+exclude_libs_probe.so: exclude_libs_probe.c
+	${CC} -shared -fPIC -o $@ ${CFLAGS} $< -lrt
+
+exclude_libs_test: exclude_libs_test.c
+	${CC} -o $@ ${CFLAGS} $< ${LDFLAGS} -ldl
+
+openssl_verify_test: openssl_verify_test.c
+	${CC} -o $@ ${CFLAGS} ${OPENSSL_CFLAGS} $< ${OPENSSL_LIBS}
+
 fake_pid_test: fake_pid_test.c
 	${CC} -o $@ ${CFLAGS} $<
 
@@ -162,9 +179,10 @@ TEST_HELPERS = timetest abi_info_test shm_layout_test time64_contract_test \
   timerfd_contract_test asan_preload_test fd_leak_test fd_liveness_test \
   fd_closure_test privilege_drop_test emfile_clock_test \
   timezone_contract_test stat_entry_points_test command_filter_thread_test \
-	rate_transition_test network_contract_test init_reentry.so ${RANDOM_TEST_DEP} \
+  rate_transition_test network_contract_test exclude_libs_test exclude_libs_probe.so \
+  init_reentry.so ${RANDOM_TEST_DEP} \
   ${FILE_TIMESTAMP_TEST_DEP} ${FAKE_PID_TEST_DEP} ${SYSCALL_TEST_DEP} \
-  ${FUTEX_TEST_DEP} ${CLOCKMALLOC_TEST_DEPS}
+  ${FUTEX_TEST_DEP} ${CLOCKMALLOC_TEST_DEPS} ${OPENSSL_TEST_DEP}
 
 test: functest
 	@echo
@@ -217,7 +235,7 @@ use_lib_%: _use_lib_test.c snippets/%.c lib%.so
 
 clean:
 	@rm -f clockmalloc_probe.so clockmalloc_test
-	@rm -f network_contract_test
+	@rm -f network_contract_test exclude_libs_probe.so exclude_libs_test openssl_verify_test
 	@rm -f ${OBJ} timetest shm_layout_test abi_info_test time64_contract_test set_mtime clock_error_test time_ops_test clock_consistency_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test timerfd_contract_test asan_preload_test fd_leak_test fd_liveness_test fd_closure_test privilege_drop_test emfile_clock_test timezone_contract_test command_filter_thread_test rate_transition_test futex_contract_test futex_requeue_test init_reentry.so fake_pid_test fake_pid_contract_test random_test file_timestamp_test stat_entry_points_test syscall_contract_test getrandom_test syscall_test $(foreach f,${TEST_SNIPPETS},use_lib_${f} lib${f}.so run_${f}) variadic_promotion variadic/*.o repeat_random libmallocintercept.so
 
 distclean: clean
