@@ -170,12 +170,28 @@ EOF
             ;;
         fedora:*|rockylinux:*|centos:*|quay.io/centos/centos:*|opensuse/tumbleweed:*)
             docker run --rm $docker_platform_arg $docker_network_arg -e "CFLAGS=${CFLAGS:-}" -e "FAKETIME_COMPILE_CFLAGS=${FAKETIME_COMPILE_CFLAGS:-}" -e "LIBFAKETIME_RUN_OPTIONAL_RUNTIME_TESTS=${LIBFAKETIME_RUN_OPTIONAL_RUNTIME_TESTS:-0}" \
+                -e "FAKETIME_TEST_PHASE_TIMEOUT=${FAKETIME_TEST_PHASE_TIMEOUT:-120}" \
+                -e "FAKETIME_PACKAGE_PHASE_TIMEOUT=${FAKETIME_PACKAGE_PHASE_TIMEOUT:-}" \
                 -v "$REPO_DIR:/src:ro" "$image" sh -eu -c '
                 run_phase() {
                     phase=$1
                     shift
+                    seconds=$FAKETIME_TEST_PHASE_TIMEOUT
+                    if [ "$phase" = package ]; then
+                        seconds=${FAKETIME_PACKAGE_PHASE_TIMEOUT:-$seconds}
+                    fi
                     printf "phase=%s\\n" "$phase"
-                    timeout "${FAKETIME_TEST_PHASE_TIMEOUT:-120}s" "$@"
+                    if timeout "${seconds}s" "$@"; then
+                        return 0
+                    else
+                        result=$?
+                        if [ "$result" -eq 124 ]; then
+                            echo "error: $phase phase timed out after ${seconds}s" >&2
+                        else
+                            echo "error: $phase phase exited with status $result" >&2
+                        fi
+                        return "$result"
+                    fi
                 }
                 # CentOS Linux 7 reached end of life.  Its final packages are
                 # kept by the kernel.org archive rather than the retired
@@ -202,7 +218,24 @@ gpgcheck=1
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
 EOF
                 fi
-                run_phase package sh -c '\''if command -v dnf >/dev/null 2>&1; then dnf -y install --allowerasing gcc make glibc-devel bash perl coreutils findutils util-linux file; elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install gcc make glibc-devel bash perl coreutils findutils util-linux file; else yum -y install gcc make glibc-devel bash perl coreutils findutils util-linux file; fi'\''
+                set -- gcc make glibc-devel bash perl coreutils findutils util-linux file
+                if [ -r /etc/centos-release ] && grep -q "^CentOS Stream release 9" /etc/centos-release; then
+                    # The CI image only needs BaseOS and AppStream. Use the
+                    # official origin directly to avoid slow third-party mirrors.
+                    # Keep the image-provided repository keys and GPG settings.
+                    run_phase package dnf -y --disablerepo="*" --enablerepo=baseos,appstream \
+                        --setopt=baseos.metalink= --setopt=appstream.metalink= \
+                        --setopt="baseos.baseurl=https://mirror.stream.centos.org/9-stream/BaseOS/\$basearch/os/" \
+                        --setopt="appstream.baseurl=https://mirror.stream.centos.org/9-stream/AppStream/\$basearch/os/" \
+                        --setopt=timeout=15 --setopt=retries=3 --setopt=install_weak_deps=False \
+                        install --allowerasing "$@"
+                elif command -v dnf >/dev/null 2>&1; then
+                    run_phase package dnf -y install --allowerasing "$@"
+                elif command -v zypper >/dev/null 2>&1; then
+                    run_phase package zypper --non-interactive install "$@"
+                else
+                    run_phase package yum -y install "$@"
+                fi
                 rm -rf /tmp/libfaketime
                 mkdir /tmp/libfaketime
                 cp -a /src/. /tmp/libfaketime/

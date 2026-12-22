@@ -235,6 +235,7 @@ jobs:
       env:
         DOCKER_PLATFORM: linux/amd64
         FAKETIME_TEST_PHASE_TIMEOUT: 120
+        FAKETIME_PACKAGE_PHASE_TIMEOUT: 300
       run: |
         set -o pipefail
         test/docker_baseline.sh quay.io/centos/centos:stream9 2>&1 | tee centos-baseline.log
