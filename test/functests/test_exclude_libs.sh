@@ -3,10 +3,9 @@
 
 init()
 {
-  typeset testsuite="$1"
   PLATFORM=$(platform)
   if [ -z "$PLATFORM" ]; then
-    echo "$testsuite: unknown platform! quitting"
+    echo "${TESTSUITE_NAME:-test_exclude_libs.sh}: unknown platform"
     return 1
   fi
   echo "# PLATFORM=$PLATFORM"
@@ -19,7 +18,7 @@ run_exclude_test()
       DYLD_FORCE_FLAT_NAMESPACE=1 EXCLUDE_LIBS_PROBE=./exclude_libs_probe.dylib \
       FAKETIME='@2000-01-01 00:00:00' "$@" ./exclude_libs_test
   else
-    env TZ=UTC LD_PRELOAD="${FAKETIME_TESTLIB:-../src/libfaketime.so.1}" \
+    caller_sensitive_linux_env TZ=UTC \
       EXCLUDE_LIBS_PROBE=./exclude_libs_probe.so \
       FAKETIME='@2000-01-01 00:00:00' "$@" ./exclude_libs_test
   fi
@@ -40,21 +39,22 @@ run_case()
 run()
 {
   typeset probe=exclude_libs_probe.so
-  init
+  init || return 1
   if [ "$PLATFORM" = "mac" ]; then
     probe=exclude_libs_probe.dylib
   fi
 
-  run_case "without EXCLUDE_LIBS the probe library sees fake time" \
+  run_testcase run_case "without EXCLUDE_LIBS the probe library sees fake time" \
     EXPECT_PROBE_REAL=0
-  run_case "an excluded library sees real time" \
+  run_testcase run_case "an excluded library sees real time" \
     EXPECT_PROBE_REAL=1 FAKETIME_EXCLUDE_LIBS="$probe"
-  run_case "a name followed by a dot matches as a prefix" \
+  run_testcase run_case "a name followed by a dot matches as a prefix" \
     EXPECT_PROBE_REAL=1 FAKETIME_EXCLUDE_LIBS=exclude_libs_probe
-  run_case "a prefix must end at a dot" \
+  run_testcase run_case "a prefix must end at a dot" \
     EXPECT_PROBE_REAL=0 FAKETIME_EXCLUDE_LIBS=exclude_libs
-  run_case "the library can be anywhere in the list" \
+  run_testcase run_case "the library can be anywhere in the list" \
     EXPECT_PROBE_REAL=1 FAKETIME_EXCLUDE_LIBS="libnothing.so,$probe"
-  run_case "exclusion holds with caching disabled" \
+  run_testcase run_case "exclusion holds with caching disabled" \
     EXPECT_PROBE_REAL=1 FAKETIME_NO_CACHE=1 FAKETIME_EXCLUDE_LIBS="$probe"
+  return 0
 }

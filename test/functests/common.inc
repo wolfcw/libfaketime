@@ -52,6 +52,22 @@ fakecmd()
 	${PLATFORM}_fakecmd "$@"
 }
 
+# Caller-sensitive tests need libfaketime to see the application or probe
+# directly. ASan's time interceptors would otherwise appear as the caller.
+caller_sensitive_linux_env()
+{
+	typeset preload="${FAKETIME_TESTLIB:-../src/libfaketime.so.1}"
+	if [ -n "${FAKETIME_SANITIZER_LIB:-}" ]; then
+		# The sanitizer harness supplies libasan:libfaketime. Reverse only
+		# these two libraries for this command and keep both loaded.
+		preload="${FAKETIME_SANITIZER_LIB#*:}:${FAKETIME_SANITIZER_LIB%%:*}"
+		env "ASAN_OPTIONS=${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0" \
+			"LD_PRELOAD=$preload" "$@"
+	else
+		env "LD_PRELOAD=$preload" "$@"
+	fi
+}
+
 # generate a sequence of numbers from a to b
 range()
 {
