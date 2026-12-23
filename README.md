@@ -428,6 +428,10 @@ When multiple threads use a timestamp file, replace a complete temporary file
 with `rename(2)` rather than overwriting the live file. This gives readers
 either complete configuration and avoids exposing a partly-written setting.
 
+Once a configuration file has given a setting, a later re-read that cannot open
+the file (it was removed, or no file descriptor is free) or finds it empty keeps
+that setting. Earlier versions fell back to `+0`, the real time.
+
 By setting the environment variable `FAKETIME_XRESET` to any value before the
 program starts, transitions between different 'x' modifier values will be
 significantly smoothed:

@@ -22,6 +22,9 @@ run()
 	run_testcase rejects_embedded_nul_configuration
 	run_testcase xreset_smooths_first_rate_change
 	run_testcase xreset_serializes_atomic_rate_transitions
+	run_testcase reload_in_threads_keeps_fake_time
+	run_testcase reload_of_removed_file_keeps_setting
+	run_testcase reload_without_free_descriptor_keeps_setting
 }
 
 config_file_cmd()
@@ -178,4 +181,38 @@ accepts_blank_and_comment_only_files()
 			return 0
 			;;
 	esac
+}
+
+# Runs config_reload_test in the given mode with a timestamp file that is
+# re-read on every clock call. Every clock read must stay in the year 2000.
+config_reload_case()
+{
+	typeset mode="$1" description="$2"
+	typeset config_file=".config_reload_test.$$"
+	echo "@2000-01-01 00:00:00" > "$config_file"
+	TZ=UTC FAKETIME_DONT_FAKE_MONOTONIC=1 FAKETIME_DISABLE_SHM=1 \
+		config_file_cmd "$config_file" ./config_reload_test "$mode"
+	typeset result=$?
+	rm -f "$config_file"
+	if [ "$result" -eq 0 ]; then
+		echo "out=1 $description - ok"
+		return 0
+	fi
+	echo "out=0 $description - bad"
+	return 1
+}
+
+reload_in_threads_keeps_fake_time()
+{
+	config_reload_case threads "threads re-reading the timestamp file never see the real time"
+}
+
+reload_of_removed_file_keeps_setting()
+{
+	config_reload_case removed "a removed timestamp file keeps the last setting"
+}
+
+reload_without_free_descriptor_keeps_setting()
+{
+	config_reload_case emfile "a re-read without a free descriptor keeps the last setting"
 }

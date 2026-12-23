@@ -19,7 +19,7 @@ ifneq ($(wildcard $(OPENSSL_PREFIX)/include/openssl/x509.h),)
 OPENSSL_TEST_DEP = openssl_verify_test
 endif
 
-all: timetest abi_info_test shm_layout_test set_mtime time_ops_test clock_consistency_test macos_clock_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test fd_leak_test fd_liveness_test emfile_clock_test timezone_contract_test command_filter_thread_test rate_transition_test exclude_libs_test exclude_libs_probe.dylib init_reentry.dylib ${OPENSSL_TEST_DEP} ${FILE_TIMESTAMP_TEST_DEP} ${FAKE_PID_TEST_DEP} test
+all: timetest abi_info_test shm_layout_test set_mtime time_ops_test clock_consistency_test macos_clock_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test fd_leak_test fd_liveness_test emfile_clock_test timezone_contract_test command_filter_thread_test rate_transition_test exclude_libs_test exclude_libs_probe.dylib config_reload_test init_reentry.dylib ${OPENSSL_TEST_DEP} ${FILE_TIMESTAMP_TEST_DEP} ${FAKE_PID_TEST_DEP} test
 
 .c.o:
 	${CC} -c ${CFLAGS} $<
@@ -84,6 +84,9 @@ exclude_libs_probe.dylib: exclude_libs_probe.c
 exclude_libs_test: exclude_libs_test.c
 	${CC} -o $@ ${CFLAGS} $< ${LDFLAGS}
 
+config_reload_test: config_reload_test.c
+	${CC} -o $@ ${CFLAGS} $<
+
 openssl_verify_test: openssl_verify_test.c
 	${CC} -o $@ ${CFLAGS} -I$(OPENSSL_PREFIX)/include $< -L$(OPENSSL_PREFIX)/lib -lcrypto
 
@@ -96,7 +99,7 @@ fake_pid_contract_test: fake_pid_contract_test.c
 macos_clock_test: macos_clock_test.c
 	${CC} -o $@ ${CFLAGS} $< ../src/libfaketime.1.dylib
 
-test: timetest abi_info_test shm_layout_test time_ops_test clock_consistency_test set_mtime macos_clock_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test fd_leak_test fd_liveness_test emfile_clock_test timezone_contract_test command_filter_thread_test rate_transition_test exclude_libs_test exclude_libs_probe.dylib init_reentry.dylib ${OPENSSL_TEST_DEP} ${RANDOM_TEST_DEP} ${FILE_TIMESTAMP_TEST_DEP} ${FAKE_PID_TEST_DEP} functest
+test: timetest abi_info_test shm_layout_test time_ops_test clock_consistency_test set_mtime macos_clock_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test fd_leak_test fd_liveness_test emfile_clock_test timezone_contract_test command_filter_thread_test rate_transition_test exclude_libs_test exclude_libs_probe.dylib config_reload_test init_reentry.dylib ${OPENSSL_TEST_DEP} ${RANDOM_TEST_DEP} ${FILE_TIMESTAMP_TEST_DEP} ${FAKE_PID_TEST_DEP} functest
 	@echo
 	@./abi_info_test
 	@./time_ops_test
@@ -107,7 +110,7 @@ functest:
 	./testframe.sh functests
 
 clean:
-	@rm -f ${OBJ} timetest abi_info_test shm_layout_test set_mtime time_ops_test clock_consistency_test macos_clock_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test fd_leak_test fd_liveness_test emfile_clock_test timezone_contract_test command_filter_thread_test rate_transition_test exclude_libs_test exclude_libs_probe.dylib openssl_verify_test init_reentry.dylib file_timestamp_test fake_pid_contract_test
+	@rm -f ${OBJ} timetest abi_info_test shm_layout_test set_mtime time_ops_test clock_consistency_test macos_clock_test clock_error_test wait_contract_test wait_api_contract_test sem_contract_test wait_timeout_contract_test fd_leak_test fd_liveness_test emfile_clock_test timezone_contract_test command_filter_thread_test rate_transition_test exclude_libs_test exclude_libs_probe.dylib openssl_verify_test config_reload_test init_reentry.dylib file_timestamp_test fake_pid_contract_test
 
 distclean: clean
 	@echo

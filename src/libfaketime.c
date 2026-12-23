@@ -48,6 +48,7 @@
 #endif
 #include <math.h>
 #include <ctype.h>
+#include <sched.h>
 #include <errno.h>
 #include <string.h>
 #include <semaphore.h>
@@ -3978,6 +3979,104 @@ static bool network_timespec_add(const struct timespec *a,
   return true;
 }
 
+/*
+ * Publishing a new fake time setting
+ *
+ * A timestamp file is re-read while other threads keep reading the clock.
+ * Re-reads are serialized by config_refresh_mutex: a thread that finds it
+ * taken keeps using the current setting instead of waiting. Every change to
+ * the setting is bracketed by a sequence counter that is odd while the change
+ * is in progress, so readers can take a consistent snapshot without a lock and
+ * retry if a change overlapped their copy.
+ */
+static pthread_mutex_t config_refresh_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int config_seq = 0;
+static __thread int config_write_depth = 0;
+/* A configuration file was read successfully; a later failed re-read keeps
+ * the setting it gave instead of reverting to the default. */
+static bool config_file_loaded = false;
+
+struct ft_clock_config
+{
+  enum ft_mode_t mode;
+  bool faked_time_set;
+  bool rate_set;
+  bool tick_inc_set;
+  double rate;
+  struct timespec faked_time;
+  struct system_time_s starttime;
+};
+
+static int config_write_begin(void)
+{
+  int old_cancel_state = PTHREAD_CANCEL_ENABLE;
+
+  if (config_write_depth++ == 0)
+  {
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+    __atomic_store_n(&config_seq, __atomic_load_n(&config_seq, __ATOMIC_RELAXED) + 1,
+                     __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+  }
+  return old_cancel_state;
+}
+
+static void config_write_end(int old_cancel_state)
+{
+  if (--config_write_depth == 0)
+  {
+    __atomic_store_n(&config_seq, __atomic_load_n(&config_seq, __ATOMIC_RELAXED) + 1,
+                     __ATOMIC_RELEASE);
+    pthread_setcancelstate(old_cancel_state, NULL);
+  }
+}
+
+static void config_copy(struct ft_clock_config *config)
+{
+  config->mode = ft_mode;
+  config->faked_time_set = user_faked_time_set;
+  config->rate_set = user_rate_set;
+  config->tick_inc_set = user_per_tick_inc_set;
+  config->rate = user_rate;
+  config->faked_time = user_faked_time_timespec;
+  config->starttime = ftpl_starttime;
+}
+
+static void config_snapshot(struct ft_clock_config *config)
+{
+  unsigned int before, spins = 0;
+
+  /* A signal handler that interrupts a change on this thread reads the
+   * partly updated setting rather than waiting for itself. */
+  if (config_write_depth > 0)
+  {
+    config_copy(config);
+    return;
+  }
+  for (;;)
+  {
+    before = __atomic_load_n(&config_seq, __ATOMIC_ACQUIRE);
+    if ((before & 1) == 0)
+    {
+      config_copy(config);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&config_seq, __ATOMIC_RELAXED) == before) return;
+    }
+    if (++spins % 64 == 0) sched_yield();
+  }
+}
+
+/* A child forked while another thread was changing the setting inherits a
+ * held mutex and an odd counter from a thread it does not have. */
+static void config_after_fork_child(void)
+{
+  pthread_mutex_init(&config_refresh_mutex, NULL);
+  if (__atomic_load_n(&config_seq, __ATOMIC_RELAXED) & 1)
+    __atomic_store_n(&config_seq, __atomic_load_n(&config_seq, __ATOMIC_RELAXED) + 1,
+                     __ATOMIC_RELAXED);
+  config_write_depth = 0;
+}
+
 /* In safe mode all input-dependent failures occur before any state is
  * committed. Validation also avoids resetting clocks or shared memory. */
 static bool parse_ft_string_internal(const char *user_faked_time, bool safe,
@@ -4293,7 +4392,16 @@ parse_modifiers:
 
 static void parse_ft_string(const char *user_faked_time)
 {
+  int cancel_state;
+
+  /* An unchanged setting needs no update; skip it before readers are made
+   * to retry. */
+  if (user_faked_time[0] != '%' &&
+      !strncmp(user_faked_time, user_faked_time_saved, BUFFERLEN))
+    return;
+  cancel_state = config_write_begin();
   (void)parse_ft_string_internal(user_faked_time, false, true);
+  config_write_end(cancel_state);
 }
 
 /* Callers must serialize application with other parser/clock state accesses. */
@@ -4304,7 +4412,11 @@ static bool __attribute__((unused)) validate_network_time_string(const char *inp
 
 static bool __attribute__((unused)) parse_network_ft_string(const char *input)
 {
-  return parse_ft_string_internal(input, true, true);
+  int cancel_state = config_write_begin();
+  bool applied = parse_ft_string_internal(input, true, true);
+
+  config_write_end(cancel_state);
+  return applied;
 }
 
 
@@ -4322,6 +4434,7 @@ static void ftpl_really_init(void)
   /* moved up here from below the dlsym calls #130 */
   dont_fake_thread = true; // Do not fake times during initialization
   dont_fake_final = false;
+  pthread_atfork(NULL, NULL, config_after_fork_child);
 
 #ifdef __APPLE__
   const char *progname = getprogname();
@@ -5024,8 +5137,9 @@ static void pthread_cleanup_mutex_lock(void *data)
 static int read_config_file(void)
 {
   char user_faked_time[BUFFERLEN];
-  static char custom_filename[BUFSIZ];
-  static char filename[BUFSIZ];
+  /* Locals: several threads may re-read the file at the same time. */
+  char custom_filename[BUFSIZ];
+  char filename[BUFSIZ];
   const char *custom_env;
   const char *home_env;
   int path_length;
@@ -5101,7 +5215,14 @@ static int read_config_file(void)
     user_faked_time[length] = 0;
 
     prepare_config_contents(user_faked_time);
+    /* A file caught while it is being rewritten in place can be empty. Keep
+     * the setting already read from it rather than failing to parse "". */
+    if (user_faked_time[0] == '\0' && config_file_loaded)
+    {
+      return -1;
+    }
     parse_ft_string(user_faked_time);
+    config_file_loaded = true;
     return 1;
   }
   return 0;
@@ -5315,7 +5436,25 @@ static int fake_clock_gettime_impl(clockid_t clk_id, struct timespec *tp)
   if (force_cache_expiration != 0)
   {
     cache_expired = 1;
-    force_cache_expiration = 0;
+  }
+
+  /* One thread re-reads the setting at a time; the others keep using the
+   * current one instead of waiting for it. Cancellation is held off so a
+   * thread cancelled inside read() cannot leave the mutex locked. */
+  bool refresh_locked = false;
+  int refresh_cancel_state = PTHREAD_CANCEL_ENABLE;
+  if (cache_expired == 1)
+  {
+    if (pthread_mutex_trylock(&config_refresh_mutex) == 0)
+    {
+      refresh_locked = true;
+      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &refresh_cancel_state);
+      force_cache_expiration = 0;
+    }
+    else
+    {
+      cache_expired = 0;
+    }
   }
 
   if (cache_expired == 1 && ft_remote_enabled && ft_remote_active &&
@@ -5350,7 +5489,11 @@ static int fake_clock_gettime_impl(clockid_t clk_id, struct timespec *tp)
     /* fake time supplied as environment variable? */
     if (parse_config_file)
     {
-      if (read_config_file() == 0) parse_ft_string(user_faked_time);
+      /* Once a file has given a setting, failing to open it again (it was
+       * removed, or no descriptor is free) keeps that setting rather than
+       * reverting to the default "+0", which would hand out the real time. */
+      if (read_config_file() == 0 && !config_file_loaded)
+        parse_ft_string(user_faked_time);
     } /* read fake time from file */
     else
     {
@@ -5359,6 +5502,14 @@ static int fake_clock_gettime_impl(clockid_t clk_id, struct timespec *tp)
     /* read monotonic faketime setting from envar */
     get_fake_monotonic_setting(&fake_monotonic_clock);
   } /* cache had expired */
+  if (refresh_locked)
+  {
+    pthread_mutex_unlock(&config_refresh_mutex);
+    pthread_setcancelstate(refresh_cancel_state, NULL);
+  }
+
+  struct ft_clock_config config;
+  config_snapshot(&config);
 
   if (infile_set)
   {
@@ -5370,17 +5521,17 @@ static int fake_clock_gettime_impl(clockid_t clk_id, struct timespec *tp)
   }
 
   /* check whether the user gave us an absolute time to fake */
-  switch (ft_mode)
+  switch (config.mode)
   {
     case FT_FREEZE:  /* a specified time */
-      if (user_faked_time_set)
+      if (config.faked_time_set)
       {
-        *tp = user_faked_time_timespec;
+        *tp = config.faked_time;
       }
       break;
 
     case FT_START_AT: /* User-specified offset */
-      if (user_per_tick_inc_set && !ft_remote_in_stat)
+      if (config.tick_inc_set && !ft_remote_in_stat)
       {
         /* increment time with every time() call */
         next_time(tp, &user_per_tick_inc);
@@ -5395,35 +5546,35 @@ static int fake_clock_gettime_impl(clockid_t clk_id, struct timespec *tp)
 #ifdef CLOCK_REALTIME_COARSE
           case CLOCK_REALTIME_COARSE:
 #endif
-            timespecsub(tp, &ftpl_starttime.real, &tdiff);
+            timespecsub(tp, &config.starttime.real, &tdiff);
             break;
           case CLOCK_MONOTONIC:
 #ifdef CLOCK_MONOTONIC_COARSE
           case CLOCK_MONOTONIC_COARSE:
 #endif
-            timespecsub(tp, &ftpl_starttime.mon, &tdiff);
+            timespecsub(tp, &config.starttime.mon, &tdiff);
             break;
           case CLOCK_MONOTONIC_RAW:
-            timespecsub(tp, &ftpl_starttime.mon_raw, &tdiff);
+            timespecsub(tp, &config.starttime.mon_raw, &tdiff);
             break;
 #ifdef CLOCK_BOOTTIME
           case CLOCK_BOOTTIME:
-            timespecsub(tp, &ftpl_starttime.boot, &tdiff);
+            timespecsub(tp, &config.starttime.boot, &tdiff);
             break;
 #endif
           default:
-            timespecsub(tp, &ftpl_starttime.real, &tdiff);
+            timespecsub(tp, &config.starttime.real, &tdiff);
             break;
         } // end of switch (clk_id)
-        if (user_rate_set)
+        if (config.rate_set)
         {
-          timespecmul(&tdiff, user_rate, &timeadj);
+          timespecmul(&tdiff, config.rate, &timeadj);
         }
         else
         {
           timeadj = tdiff;
         }
-        timespecadd(&user_faked_time_timespec, &timeadj, tp);
+        timespecadd(&config.faked_time, &timeadj, tp);
       }
       break;
 
@@ -6209,7 +6360,7 @@ int clock_settime(clockid_t clk_id, const struct timespec *tp) {
     const char *error = NULL;
     FILE *envfile;
     int path_length;
-    static char custom_filename[BUFSIZ];
+    char custom_filename[BUFSIZ];
     path_length = snprintf(custom_filename, sizeof(custom_filename), "%s",
                            getenv("FAKETIME_TIMESTAMP_FILE"));
 
