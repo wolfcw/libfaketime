@@ -3,11 +3,14 @@
  *
  * Run with FAKETIME_TIMESTAMP_FILE naming a file that holds
  * "@2000-01-01 00:00:00" and FAKETIME_NO_CACHE=1, so that every clock read
- * re-reads the file. Every result must be in the year 2000.
+ * re-reads the file. Every result must be in the year 2000, except in the
+ * unset mode once the variable no longer names the file.
  *
  *   threads  several threads read the clock at once for two seconds
  *   removed  the file is removed while the program runs
  *   emfile   the clock is read while no file descriptor is free
+ *   unset    the variable is unset or emptied while the program runs; HOME
+ *            must name a writable directory without a .faketimerc
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -26,13 +29,18 @@
 
 static long real_results;
 
-static int is_fake(void)
+static int current_year(void)
 {
   struct timespec ts;
   struct tm calendar;
 
   if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
-  return gmtime_r(&ts.tv_sec, &calendar) != NULL && calendar.tm_year == 100;
+  return gmtime_r(&ts.tv_sec, &calendar) != NULL ? calendar.tm_year + 1900 : 0;
+}
+
+static int is_fake(void)
+{
+  return current_year() == 2000;
 }
 
 static void *reader(void *arg)
@@ -118,11 +126,69 @@ static int check_emfile(void)
   return result;
 }
 
+static int expect_year(const char *step, int low, int high)
+{
+  int year = current_year();
+
+  if (year >= low && year <= high) return 0;
+  fprintf(stderr, "%s: the clock returned the year %d\n", step, year);
+  return 1;
+}
+
+static int write_file(const char *path, const char *contents)
+{
+  FILE *file = fopen(path, "w");
+
+  if (file == NULL) return -1;
+  if (fputs(contents, file) == EOF)
+  {
+    fclose(file);
+    return -1;
+  }
+  return fclose(file);
+}
+
+static int check_unset(void)
+{
+  const char *home = getenv("HOME");
+  const char *env = getenv("FAKETIME_TIMESTAMP_FILE");
+  char path[4096], user_file[4096];
+  int result = 0;
+
+  if (home == NULL || env == NULL || !is_fake()) return 2;
+  snprintf(path, sizeof(path), "%s", env);
+  snprintf(user_file, sizeof(user_file), "%s/.faketimerc", home);
+  /* The first read after an "@" setting can be slightly before the given
+   * time, so stay away from the turn of the year. */
+  if (write_file(path, "@2000-07-01 00:00:00\n") != 0) return 2;
+
+  unsetenv("FAKETIME_TIMESTAMP_FILE");
+  result |= expect_year("variable unset", 2020, 9999);
+  setenv("FAKETIME", "@2005-07-01 00:00:00", 1);
+  result |= expect_year("FAKETIME set afterwards", 2005, 2005);
+  setenv("FAKETIME_TIMESTAMP_FILE", path, 1);
+  result |= expect_year("variable set again", 2000, 2000);
+  setenv("FAKETIME_TIMESTAMP_FILE", "", 1);
+  result |= expect_year("variable empty", 2005, 2005);
+
+  setenv("FAKETIME_TIMESTAMP_FILE", path, 1);
+  result |= expect_year("variable set a third time", 2000, 2000);
+  if (write_file(user_file, "# no setting\n") != 0) return 2;
+  unsetenv("FAKETIME_TIMESTAMP_FILE");
+  result |= expect_year("variable unset, blank .faketimerc", 2005, 2005);
+  if (write_file(user_file, "@2010-07-01 00:00:00\n") != 0) return 2;
+  result |= expect_year("variable unset, .faketimerc", 2010, 2010);
+  if (unlink(user_file) != 0) return 2;
+  result |= expect_year(".faketimerc removed", 2010, 2010);
+  return result;
+}
+
 int main(int argc, char **argv)
 {
   if (argc != 2) return 2;
   if (strcmp(argv[1], "threads") == 0) return check_threads();
   if (strcmp(argv[1], "removed") == 0) return check_removed();
   if (strcmp(argv[1], "emfile") == 0) return check_emfile();
+  if (strcmp(argv[1], "unset") == 0) return check_unset();
   return 2;
 }

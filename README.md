@@ -430,7 +430,9 @@ either complete configuration and avoids exposing a partly-written setting.
 
 Once a configuration file has given a setting, a later re-read that cannot open
 the file (it was removed, or no file descriptor is free) or finds it empty keeps
-that setting. Earlier versions fell back to `+0`, the real time.
+that setting. Earlier versions fell back to `+0`, the real time. Unsetting
+`FAKETIME_TIMESTAMP_FILE`, or setting it to an empty string, drops the setting
+its file gave at the next re-read.
 
 By setting the environment variable `FAKETIME_XRESET` to any value before the
 program starts, transitions between different 'x' modifier values will be
