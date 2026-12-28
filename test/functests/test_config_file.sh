@@ -25,6 +25,7 @@ run()
 	run_testcase reload_in_threads_keeps_fake_time
 	run_testcase reload_of_removed_file_keeps_setting
 	run_testcase reload_without_free_descriptor_keeps_setting
+	run_testcase unsetting_file_variable_drops_setting
 }
 
 config_file_cmd()
@@ -215,4 +216,14 @@ reload_of_removed_file_keeps_setting()
 reload_without_free_descriptor_keeps_setting()
 {
 	config_reload_case emfile "a re-read without a free descriptor keeps the last setting"
+}
+
+unsetting_file_variable_drops_setting()
+{
+	typeset home=".config_reload_home.$$"
+	mkdir "$home" || return 1
+	HOME="$home" config_reload_case unset "unsetting FAKETIME_TIMESTAMP_FILE drops the setting of its file"
+	typeset result=$?
+	rm -rf "$home"
+	return "$result"
 }

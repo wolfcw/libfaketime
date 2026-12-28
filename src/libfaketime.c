@@ -3995,6 +3995,8 @@ static __thread int config_write_depth = 0;
 /* A configuration file was read successfully; a later failed re-read keeps
  * the setting it gave instead of reverting to the default. */
 static bool config_file_loaded = false;
+/* That file was the one named by FAKETIME_TIMESTAMP_FILE. */
+static bool config_file_custom = false;
 
 struct ft_clock_config
 {
@@ -5144,6 +5146,7 @@ static int read_config_file(void)
   const char *home_env;
   int path_length;
   int faketimerc;
+  bool custom_opened;
   /* check whether there's a .faketimerc in the user's home directory, or
    * a system-wide /etc/faketimerc present.
    * The /etc/faketimerc handling has been contributed by David Burley,
@@ -5158,6 +5161,12 @@ static int read_config_file(void)
     {
       custom_filename[0] = '\0';
     }
+  }
+  else if (config_file_custom)
+  {
+    /* The variable was unset, so the setting its file gave no longer applies. */
+    config_file_loaded = false;
+    config_file_custom = false;
   }
   home_env = getenv("HOME");
   if (home_env != NULL && home_env[0] != '\0')
@@ -5174,6 +5183,7 @@ static int read_config_file(void)
   {
     faketimerc = open(custom_filename, O_RDONLY | O_CLOEXEC);
   }
+  custom_opened = (faketimerc != -1);
   if (faketimerc == -1 && filename[0] != '\0')
   {
     faketimerc = open(filename, O_RDONLY | O_CLOEXEC);
@@ -5216,12 +5226,14 @@ static int read_config_file(void)
 
     prepare_config_contents(user_faked_time);
     /* A file caught while it is being rewritten in place can be empty. Keep
-     * the setting already read from it rather than failing to parse "". */
-    if (user_faked_time[0] == '\0' && config_file_loaded)
+     * the setting already read from it rather than failing to parse "". If no
+     * file's setting applies, let the caller use FAKETIME or the default. */
+    if (user_faked_time[0] == '\0' && user_faked_time_saved[0] != '\0')
     {
-      return -1;
+      return config_file_loaded ? -1 : 0;
     }
     parse_ft_string(user_faked_time);
+    config_file_custom = custom_opened;
     config_file_loaded = true;
     return 1;
   }
